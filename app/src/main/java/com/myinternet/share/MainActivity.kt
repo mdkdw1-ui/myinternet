@@ -1224,4 +1224,83 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_SETTINGS))
         }
     }
+
+    // ★ 기능 토글 UI (DNS/AdGuard/멀티홉) + AdGuard 상태 표시
+    private fun addFeatureToggleUI(root: LinearLayout, d: Float) {
+        val label = TextView(this).apply {
+            text = "⚙️ VPN 기능 토글"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#4A148C"))
+            setPadding(4, (20 * d).toInt(), 0, (8 * d).toInt())
+        }
+        root.addView(label)
+
+        val features = listOf(
+            Triple("🛡️ DNS 보호", FeatureFlags.DNS_ENABLED, "hev mapdns를 통한 안전한 DNS"),
+            Triple("🚫 광고 차단 (AdGuard)", FeatureFlags.ADBLOCK_ENABLED, "204,137개 광고 도메인 차단 · 게임 도메인 자동 허용"),
+            Triple("🔗 전체 VPN (멀티홉)", FeatureFlags.MULTIHOP_ENABLED, "모든 트래픽을 VPN으로 (사설 IP 제외)")
+        )
+
+        for ((text, key, desc) in features) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+                setBackgroundColor(Color.WHITE)
+            }
+            val sw = Switch(this).apply {
+                this.text = text
+                textSize = 14f
+                isChecked = FeatureFlags.isEnabled(context, key)
+                setOnCheckedChangeListener { _, isChecked ->
+                    FeatureFlags.setEnabled(context, key, isChecked)
+                    Toast.makeText(context, "VPN 재연결 시 적용됩니다", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val descTv = TextView(this).apply {
+                this.text = desc
+                textSize = 11f
+                setTextColor(Color.parseColor("#888888"))
+                setPadding(0, (4 * d).toInt(), 0, 0)
+            }
+            card.addView(sw)
+            card.addView(descTv)
+            root.addView(card, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, 4, 4, 4) })
+        }
+
+        // ★ AdGuard 실시간 상태 표시
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.parseColor("#EEF2F7"))
+        }
+        val statusTv = TextView(this).apply {
+            text = "AdGuard: 차단 ${AdBlockFilterManager.size()} / 허용 ${AdBlockFilterManager.whitelistSize()}"
+            textSize = 12f
+            setTextColor(Color.parseColor("#1565C0"))
+            setTypeface(null, Typeface.BOLD)
+        }
+        statusCard.addView(statusTv, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val refreshBtn = Button(this).apply {
+            text = "🔄"
+            textSize = 14f
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                statusTv.text = "AdGuard: 차단 ${AdBlockFilterManager.size()} / 허용 ${AdBlockFilterManager.whitelistSize()}"
+            }
+        }
+        statusCard.addView(refreshBtn)
+        root.addView(statusCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, (8 * d).toInt(), 4, 0) })
+
+        // ★ 안내 텍스트
+        val hint = TextView(this).apply {
+            text = "※ 토글 변경 후에는 [연결 해제] → [연결]을 다시 눌러야 적용됩니다."
+            textSize = 10f
+            setTextColor(Color.parseColor("#666666"))
+            setPadding(4, (8 * d).toInt(), 4, 0)
+        }
+        root.addView(hint)
+    }
 }

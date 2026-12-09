@@ -5,3 +5,6 @@ local.properties
 .idea/
 captures/
 output.txt
+
+*.bak*
+*.bak-before-*
