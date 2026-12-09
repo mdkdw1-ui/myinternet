@@ -75,7 +75,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
 
-        if (!VpnClientService.running) {
+        if (!BraveVPNService.running) {
             val detected = NetUtil.serverHost(this)
             if (hostEt.text.toString().isBlank() ||
                 hostEt.text.toString() == NetUtil.FALLBACK
@@ -235,7 +235,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
 
             setOnClickListener {
-                if (VpnClientService.running || isConnecting) {
+                if (BraveVPNService.running || isConnecting) {
                     stopClientSafely()
                 } else {
                     Toast.makeText(
@@ -488,7 +488,7 @@ class MainActivity : Activity() {
                 try {
                     refresh()
 
-                    if (VpnClientService.running) {
+                    if (BraveVPNService.running) {
                         val stats = TProxyService.TProxyGetStats()
 
                         if (stats.size >= 4) {
@@ -518,6 +518,8 @@ class MainActivity : Activity() {
                             lastRx = rx
                         }
                     } else if (ServerService.running) {
+                        val adblockInfo = if (FeatureFlags.isEnabled(this@MainActivity, FeatureFlags.ADBLOCK_ENABLED))
+                            " | 광고차단:${AdBlockFilterManager.size()}" else ""
                         val wgInfo =
                             if (WireGuardService.running) " | WG 활성" else ""
 
@@ -560,7 +562,7 @@ class MainActivity : Activity() {
             return
         }
 
-        if (VpnClientService.running) {
+        if (BraveVPNService.running) {
             updateStatus(
                 "모드 전환 중...",
                 "기존 연결을 안전하게 해제하는 중",
@@ -584,7 +586,7 @@ class MainActivity : Activity() {
     }
 
     private fun startQrScanLegacy() {
-        if (VpnClientService.running) {
+        if (BraveVPNService.running) {
             Toast.makeText(
                 this,
                 "VPN 연결 중에는 QR 스캔 불가. 먼저 연결 해제하세요.",
@@ -743,7 +745,7 @@ class MainActivity : Activity() {
             return
         }
 
-        if (VpnClientService.running) {
+        if (BraveVPNService.running) {
             Toast.makeText(
                 this,
                 "클라이언트 VPN을 먼저 끄세요",
@@ -858,10 +860,10 @@ class MainActivity : Activity() {
             uiHandler.removeCallbacks(timeoutRunnable)
 
             val stopIntent =
-                Intent(this, VpnClientService::class.java).setAction("stop")
+                Intent(this, BraveVPNService::class.java).setAction("stop")
 
             startService(stopIntent)
-            stopService(Intent(this, VpnClientService::class.java))
+            stopService(Intent(this, BraveVPNService::class.java))
 
             val cm =
                 getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -940,7 +942,7 @@ class MainActivity : Activity() {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)
 
-            val intent = Intent(this, VpnClientService::class.java)
+            val intent = Intent(this, BraveVPNService::class.java)
                 .putExtra("host", host)
                 .putExtra("mode", selectedMode)
 
@@ -1162,10 +1164,10 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        val vpnOn = VpnClientService.running
+        val vpnOn = BraveVPNService.running
         val wgOn = WireGuardService.running
         val srvOn = ServerService.running
-        val activeMode = VpnClientService.currentActiveMode
+        val activeMode = BraveVPNService.currentActiveMode
 
         if (srvOn) {
             btnServer.text = "서버 중지 (실행 중)"

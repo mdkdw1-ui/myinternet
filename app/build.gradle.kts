@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+repositories {
+    flatDir { dirs("libs") }
+}
+
 android {
     namespace = "com.myinternet.share"
     compileSdk = 34
@@ -59,6 +63,11 @@ android {
 }
 
 dependencies {
+    // ★ firestack AAR (libs/firestack.aar 있으면 사용, 없으면 무시)
+    fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar")))
+        .forEach { implementation(it) }
+    // ★ firestack Maven (있으면 사용)
+    try { implementation("com.celzero:firestack:0.0.0@aar") } catch (_: Throwable) {}
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.zxing:core:3.5.3")

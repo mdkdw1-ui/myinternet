@@ -1,0 +1,139 @@
+# myplayer 앱·서버 상태 정리
+# 생성일: 2026-11-26
+
+## 1. 현재 확인된 상태
+
+- Android 저장소: ~/myplayer
+- GitHub: https://github.com/mdkdw1-ui/myplay
+- 브랜치: main
+- 최근 커밋: fee0ab7 Remove diagnostic channel overlay and prevent duplicate work and leaks
+- origin/main 동기화: 완료
+- Android 빌드·설치·실행: 성공
+- 서버: oravm1
+- 서버 서비스: myapi
+- 서버 경로: /opt/myapi
+- 서버는 Git 저장소가 아니므로 변경은 직접 적용됨
+- 서버 /play: 410 처리 확인
+- myapi 서비스: active (running)
+
+## 2. 서버 로그로 확인된 정상 동작
+
+- 챕터 분석: 정상
+- YouTube 챕터 기반 타임스탬프: 정상
+- 챕터 디스크 캐시 저장: 정상
+- 챕터 결과 전달: 정상
+- 오디오 백그라운드 다운로드: 정상
+- moov front 처리: 정상
+- 프리페치 HEAD 요청: 정상
+- 챕터 취소: 정상
+- JWT 토큰 포함 요청: 정상 처리
+- /health_check: 200
+
+## 3. 확인된 문제
+
+### 3.1 Groq HTTP 400
+
+로그:
+[GROQ] HTTP 400
+[GROQ] BODY: {"error":{"message":"Failed to generate JSON. Please adjust your prompt. See 'failed_generation' for more details.","type":"invalid_request_error","code":"json_validate_failed","failed_generation":"Could you please provide the list of candidate titles?"}}
+
+원인 추정:
+- Groq에 후보 제목 목록(candidate_titles)이 전달되지 않았거나 비어 있음
+- Groq 프롬프트가 JSON 출력 형식과 후보 제목 사용 규칙을 충분히 명시하지 않음
+- 단순 재시도만으로는 재발 가능
+
+수정 방향:
+- Groq 호출 전 candidate_titles 존재·비어 있지 않음 검증
+- 후보 제목이 없으면 Groq 호출을 건너뜀
+- Google 제목, YouTube 제목, 기존 챕터 제목 등으로 안전한 fallback 적용
+- Groq 프롬프트에 JSON 스키마와 후보 제목만 사용하라는 규칙 명시
+- JSON 실패 시 1회 재시도, 이후 fallback
+
+### 3.2 NIM HTTP 503
+
+로그:
+[NIM] calling minimaxai/minimax-m3.1-flash...
+[NIM] HTTP 503
+[NIM] BODY: {"error": {"message": "content safety screening is temporarily unavailable"}}
+
+원인:
+- NVIDIA NIM의 일시적 외부 서비스 제한
+- 서버 코드 자체의 영구 오류는 아님
+
+수정 방향:
+- 즉시 fallback하지 않고 짧은 backoff 후 1~2회 재시도
+- 재시도 후에도 503이면 Mistral fallback
+- Mistral도 실패하면 Google 제목·기존 챕터 제목으로 안전하게 마무리
+- 외부 AI 한 곳 실패로 전체 챕터 작업이 실패하지 않게 처리
+
+### 3.3 이전 /media_audio_only 504
+
+로그:
+GET /media_audio_only?v=CpTiyCMsg6g ... 504
+
+원인 추정:
+- YouTube 추출 지연
+- 외부 네트워크 지연
+- 다수 백그라운드 다운로드로 인한 일시적 병목
+- Nginx 타임아웃 가능성
+
+수정 방향:
+- 재현 여부 확인 후 타임아웃·동시성 조정
+- 앱에서 504 발생 시 제한적 재시도 검토
+
+## 4. 관련 서버 파일
+
+- whisper_search.py
+  - GROQ API 호출
+  - groq(lyrics, candidates) 함수
+  - Groq chat completions 호출
+- chapter_pipeline.py
+  - 챕터 파이프라인
+  - Groq pacing, 429 재시도
+  - NIM·Mistral 관련 로직 가능성
+- identify_chapters.py
+  - Groq chat 및 transcription 테스트용 파일 가능성
+
+## 5. 다음 확인 명령
+
+### Groq 호출부 확인
+
+ssh oravm1 'cd /opt/myapi && sed -n "1,150p" whisper_search.py'
+
+### NIM 호출 파일 찾기
+
+ssh oravm1 'cd /opt/myapi && grep -Rnl "NIM\|minimax\|content safety\|mistral" --include="*.py" . 2>/dev/null | grep -v venv'
+
+### NIM 코드 확인
+
+ssh oravm1 'cd /opt/myapi && grep -n -E "NIM|minimax|content safety|mistral|503|retry|backoff" chapter_pipeline.py | head -n 120'
+
+### Groq 400·NIM 로그 위치 찾기
+
+ssh oravm1 'cd /opt/myapi && grep -Rnl "GROQ\] HTTP\|GROQ\] BODY\|NIM\] calling\|NIM\] HTTP\|NIM\] BODY" --include="*.py" . 2>/dev/null | grep -v venv'
+
+### 최근 오류 로그
+
+ssh oravm1 'sudo journalctl -u myapi --since "2 hours ago" --no-pager | grep -E "sBCoLWf6iO0|GROQ|NIM|mistral|fix|whisper|candidate|json_validate|503|400" | tail -n 250'
+
+## 6. 수정 원칙
+
+- 단발성 수정 금지
+- 오류 원인과 재발 조건을 먼저 확인
+- 외부 API 일시 장애와 코드·입력 오류를 구분
+- Groq 400은 입력·프롬프트 문제 우선 해결
+- NIM 503은 일시 장애로 짧은 재시도 후 fallback
+- 후보 제목이 없으면 AI 호출을 하지 않고 안전한 fallback 사용
+- 챕터 작업은 외부 AI 한 곳 실패로 전체 실패하지 않게 처리
+- 서버 변경 후 myapi 재시작 및 실사용 로그로 재검증
+
+## 7. 현재 진행 상태
+
+| 순번 | 대상 | 작업 | 상태 |
+|---:|---|---|---|
+| 1~9 | Android 앱 | 코드 변경·빌드·설치·푸시 | 완료 |
+| 10 | 서버 /play | 410 처리 | 완료 |
+| 11 | Android 전체 | 빌드·설치·실행 | 완료 |
+| 12 | 서버·앱 실사용 | 챕터·JWT·TTL·재생 안정성 테스트 | 진행 중 |
+| 13 | 서버 Groq | 후보 제목 누락·JSON 실패 근본 수정 | 진행 중 |
+| 14 | 서버 NIM | 503 일시 장애 재시도·fallback 정책 | 진행 중 |

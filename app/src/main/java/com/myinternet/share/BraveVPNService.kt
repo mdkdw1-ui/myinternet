@@ -1,0 +1,214 @@
+package com.myinternet.share
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import hev.htproxy.TProxyService
+import java.io.File
+import java.net.Inet4Address
+import kotlin.concurrent.thread
+
+class BraveVPNService : VpnService() {
+    private var pfd: ParcelFileDescriptor? = null
+    private var started = false
+    private var statsThread: Thread? = null
+    private val PREFS_NAME = "vpn_prefs"
+    private val KEY_HOST = "last_host"
+    private val KEY_MODE = "last_mode"
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "stop") {
+            stopTunnel()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        promoteForeground()
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var host = intent?.getStringExtra("host")
+        val mode = intent?.getStringExtra("mode") ?: prefs.getString(KEY_MODE, "udp") ?: "udp"
+
+        if (host.isNullOrBlank()) host = prefs.getString(KEY_HOST, null)
+        if (host.isNullOrBlank()) {
+            host = detectGatewayHost()
+            if (host.isNullOrBlank()) {
+                stopTunnel(); stopSelf(); return START_NOT_STICKY
+            }
+        }
+        prefs.edit().putString(KEY_HOST, host).putString(KEY_MODE, mode).apply()
+
+        // AdGuard 필터 로드 (토글 ON일 때만)
+        if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) {
+            thread(isDaemon = true) { AdBlockFilterManager.load(this) }
+        }
+
+        startTunnel(host, mode)
+        return START_STICKY
+    }
+
+    private fun promoteForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("vpn", "VPN 상태", NotificationManager.IMPORTANCE_LOW)
+        )
+        val flags = StringBuilder()
+        if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS ")
+        if (FeatureFlags.isEnabled(this, FeatureFlags.FIREWALL_ENABLED)) flags.append("방화벽 ")
+        if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
+        if (FeatureFlags.isEnabled(this, FeatureFlags.MULTIHOP_ENABLED)) flags.append("멀티홉 ")
+
+        val n = Notification.Builder(this, "vpn")
+            .setContentTitle("MyInternet VPN")
+            .setContentText("활성: ${flags.toString().trim()}")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(2, n)
+        }
+    }
+
+    private fun detectGatewayHost(): String? {
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                val lp = cm.getLinkProperties(n) ?: continue
+                for (r in lp.routes) {
+                    val g = r.gateway
+                    if (r.isDefaultRoute && g is Inet4Address && !g.isAnyLocalAddress) return g.hostAddress
+                }
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    private fun startTunnel(host: String, mode: String) {
+        stopTunnel()
+        try {
+            System.setProperty("java.io.tmpdir", filesDir.absolutePath)
+            Class.forName("hev.htproxy.TProxyService")
+
+            val builder = Builder()
+                .setSession("MyInternet")
+                .setMtu(1280)
+                .addAddress("198.18.0.1", 32)
+                .addDnsServer("198.18.0.2")
+                .addDisallowedApplication(packageName)
+
+            // ★ 멀티홉 모드: 전체 라우팅 / 일반 모드: 사설 IP 제외
+            if (FeatureFlags.isEnabled(this, FeatureFlags.MULTIHOP_ENABLED)) {
+                builder.addRoute("0.0.0.0", 0)
+                AppLog.i("vpn", "멀티홉 모드: 전체 라우팅 활성")
+            } else {
+                for (i in 1..223) {
+                    if (i == 10 || i == 127) continue
+                    if (i == 172) {
+                        for (j in 0..255) {
+                            if (j in 16..31) continue
+                            builder.addRoute("172.$j.0.0", 16)
+                        }
+                    } else if (i == 192) {
+                        for (j in 0..255) {
+                            if (j == 168) continue
+                            builder.addRoute("192.$j.0.0", 16)
+                        }
+                    } else {
+                        builder.addRoute("$i.0.0.0", 8)
+                    }
+                }
+            }
+
+            val fd = builder.establish() ?: run {
+                AppLog.e("vpn", "establish 실패")
+                stopSelf()
+                return
+            }
+            pfd = fd
+
+            val logFile = File(filesDir, "hev.log")
+            val cfg = File(filesDir, "hev.yml")
+            val udpMode = if (mode == "tcp") "tcp" else "udp"
+            val dnsLine = if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED))
+                "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 10000"
+            else "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 0"
+
+            cfg.writeText(
+                """
+                tunnel:
+                  mtu: 1280
+                  ipv4: 198.18.0.1
+                socks5:
+                  address: $host
+                  port: ${ServerService.PORT}
+                  udp: '$udpMode'
+                  pipeline: true
+                mapdns:
+                $dnsLine
+                misc:
+                  log-file: ${logFile.absolutePath}
+                  log-level: warn
+                  read-write-timeout: 300000
+                """.trimIndent() + "\n"
+            )
+
+            if (!TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)) {
+                AppLog.e("vpn", "TProxyStartService 실패")
+                stopTunnel(); stopSelf(); return
+            }
+            started = true
+            running = true
+            currentActiveMode = mode
+            AppLog.i("vpn", "터널 시작: host=$host mode=$mode")
+            startStats()
+        } catch (t: Throwable) {
+            AppLog.e("vpn", "터널 시작 실패", t)
+            stopTunnel(); stopSelf()
+        }
+    }
+
+    private fun startStats() {
+        statsThread = thread(isDaemon = true) {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    Thread.sleep(5000)
+                    val s = TProxyService.TProxyGetStats()
+                    if (s.size >= 4) AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
+                }
+            } catch (_: InterruptedException) {} catch (_: Throwable) {}
+        }
+    }
+
+    private fun stopTunnel() {
+        statsThread?.interrupt(); statsThread = null
+        if (started) {
+            started = false
+            try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+            try { Thread.sleep(250) } catch (_: Exception) {}
+        }
+        running = false; currentActiveMode = ""
+        try { pfd?.close() } catch (_: Exception) {}
+        pfd = null
+    }
+
+    override fun onRevoke() { stopTunnel(); stopSelf() }
+    override fun onDestroy() { stopTunnel(); super.onDestroy() }
+
+    companion object {
+        @Volatile var running = false
+        @Volatile var currentActiveMode = ""
+    }
+}
