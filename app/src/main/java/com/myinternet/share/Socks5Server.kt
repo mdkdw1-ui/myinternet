@@ -30,6 +30,11 @@ class Socks5Server(private val port: Int) {
         ss.bind(InetSocketAddress(port))
         server = ss
         AppLog.i("srv", "SOCKS5 서버 시작 :$port")
+        try {
+            if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
+                AdBlockFilterManager.load(App.instance)
+            }
+        } catch (_: Throwable) {}
         pool.execute {
             while (running) {
                 try {
@@ -126,6 +131,17 @@ class Socks5Server(private val port: Int) {
 
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
         if (host.startsWith("198.18.")) { reply(o, 5); return }
+
+        // ★ AdGuard: TCP CONNECT 단계에서 광고 도메인 차단 (게임은 자동 허용)
+        try {
+            if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
+                if (AdBlockFilterManager.isBlocked(host)) {
+                    AppLog.i("srv", "광고 TCP 차단: $host:$dport")
+                    reply(o, 2)
+                    return
+                }
+            }
+        } catch (_: Throwable) {}
         var r: Socket? = null
         var err: Exception? = null
         val startTime = System.currentTimeMillis()

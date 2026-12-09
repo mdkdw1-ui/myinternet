@@ -3,10 +3,6 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-repositories {
-    flatDir { dirs("libs") }
-}
-
 android {
     namespace = "com.myinternet.share"
     compileSdk = 34
@@ -63,15 +59,14 @@ android {
 }
 
 dependencies {
-    // ★ firestack AAR (libs/firestack.aar 있으면 사용, 없으면 무시)
-    fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar")))
-        .forEach { implementation(it) }
-    // ★ firestack Maven (있으면 사용)
-    try { implementation("com.celzero:firestack:0.0.0@aar") } catch (_: Throwable) {}
+    // ★ libs/ 폴더의 AAR/JAR 자동 포함 (firestack 등 넣으면 자동 빌드에 포함됨)
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
+
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.zxing:core:3.5.3")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.wireguard.android:tunnel:1.0.20230706")
+
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
 }
