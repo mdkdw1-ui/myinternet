@@ -1241,9 +1241,9 @@ class MainActivity : Activity() {
         root.addView(sectionLabel)
 
         root.addView(buildToggleCard(d, "🛡️ DNS 보호",
-            "hev mapdns를 통한 안전한 DNS (198.18.0.2)", FeatureFlags.DNS_ENABLED))
+            "hev mapdns를 통한 안전한 DNS (클라 재연결 시 적용)", FeatureFlags.DNS_ENABLED))
         root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
-            "광고/추적 도메인 차단 · 게임 도메인은 자동 허용", FeatureFlags.ADBLOCK_ENABLED))
+            "광고/추적 도메인 차단 (서버 재시작 시 적용)", FeatureFlags.ADBLOCK_ENABLED))
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1281,10 +1281,12 @@ class MainActivity : Activity() {
             .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
         val hint = TextView(this).apply {
-            text = "※ 토글 변경 후 [연결 해제] → [연결] 다시 눌러야 적용됩니다."
+            text = "※ DNS 보호 → 클라 VPN 재연결 ([연결 해제] → [연결])\n" +
+                   "※ 광고 차단 → 서버 재시작 ([서버 중지] → [서버 시작])"
             textSize = 10f
-            setTextColor(Color.parseColor("#888888"))
+            setTextColor(Color.parseColor("#666666"))
             setPadding(4, (8 * d).toInt(), 4, 0)
+            setLineSpacing(0f, 1.3f)
         }
         root.addView(hint)
     }
