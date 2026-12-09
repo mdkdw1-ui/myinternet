@@ -5,3 +5,11 @@ local.properties
 .idea/
 captures/
 output.txt
+
+# Keystore / secrets (never commit)
+*.keystore
+*.jks
+*.p12
+release.p12
+*.pem
+*.key
