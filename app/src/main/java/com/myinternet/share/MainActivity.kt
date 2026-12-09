@@ -441,6 +441,8 @@ class MainActivity : Activity() {
             }
         )
 
+        addFeatureToggleUI(root, d)
+
         setContentView(ScrollView(this).apply {
             addView(root)
         })
@@ -1225,82 +1227,104 @@ class MainActivity : Activity() {
         }
     }
 
-    // ★ 기능 토글 UI (DNS/AdGuard/멀티홉) + AdGuard 상태 표시
+
+
+    // ★ 기능 토글 UI (DNS/AdBlock 2개 + 실시간 상태)
     private fun addFeatureToggleUI(root: LinearLayout, d: Float) {
-        val label = TextView(this).apply {
-            text = "⚙️ VPN 기능 토글"
+        val sectionLabel = TextView(this).apply {
+            text = "⚙️ VPN 기능"
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#4A148C"))
-            setPadding(4, (20 * d).toInt(), 0, (8 * d).toInt())
+            setPadding((4 * d).toInt(), (20 * d).toInt(), 0, (8 * d).toInt())
         }
-        root.addView(label)
+        root.addView(sectionLabel)
 
-        val features = listOf(
-            Triple("🛡️ DNS 보호", FeatureFlags.DNS_ENABLED, "hev mapdns를 통한 안전한 DNS"),
-            Triple("🚫 광고 차단 (AdGuard)", FeatureFlags.ADBLOCK_ENABLED, "204,137개 광고 도메인 차단 · 게임 도메인 자동 허용"),
-            Triple("🔗 전체 VPN (멀티홉)", FeatureFlags.MULTIHOP_ENABLED, "모든 트래픽을 VPN으로 (사설 IP 제외)")
-        )
+        root.addView(buildToggleCard(d, "🛡️ DNS 보호",
+            "hev mapdns를 통한 안전한 DNS (198.18.0.2)", FeatureFlags.DNS_ENABLED))
+        root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
+            "광고/추적 도메인 차단 · 게임 도메인은 자동 허용", FeatureFlags.ADBLOCK_ENABLED))
 
-        for ((text, key, desc) in features) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
-                setBackgroundColor(Color.WHITE)
-            }
-            val sw = Switch(this).apply {
-                this.text = text
-                textSize = 14f
-                isChecked = FeatureFlags.isEnabled(context, key)
-                setOnCheckedChangeListener { _, isChecked ->
-                    FeatureFlags.setEnabled(context, key, isChecked)
-                    Toast.makeText(context, "VPN 재연결 시 적용됩니다", Toast.LENGTH_SHORT).show()
-                }
-            }
-            val descTv = TextView(this).apply {
-                this.text = desc
-                textSize = 11f
-                setTextColor(Color.parseColor("#888888"))
-                setPadding(0, (4 * d).toInt(), 0, 0)
-            }
-            card.addView(sw)
-            card.addView(descTv)
-            root.addView(card, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, 4, 4, 4) })
-        }
-
-        // ★ AdGuard 실시간 상태 표시
         val statusCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
             setBackgroundColor(Color.parseColor("#EEF2F7"))
         }
-        val statusTv = TextView(this).apply {
-            text = "AdGuard: 차단 ${AdBlockFilterManager.size()} / 허용 ${AdBlockFilterManager.whitelistSize()}"
+        val adblockStatus = TextView(this).apply {
+            text = getAdGuardStatus()
             textSize = 12f
             setTextColor(Color.parseColor("#1565C0"))
             setTypeface(null, Typeface.BOLD)
         }
-        statusCard.addView(statusTv, LinearLayout.LayoutParams(0, -2, 1f))
+        val dnsStatus = TextView(this).apply {
+            text = getDnsStatus()
+            textSize = 11f
+            setTextColor(Color.parseColor("#666666"))
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+        statusCard.addView(adblockStatus)
+        statusCard.addView(dnsStatus)
 
         val refreshBtn = Button(this).apply {
-            text = "🔄"
-            textSize = 14f
+            text = "🔄 상태 갱신"
+            textSize = 12f
             setBackgroundColor(Color.parseColor("#1565C0"))
             setTextColor(Color.WHITE)
             setOnClickListener {
-                statusTv.text = "AdGuard: 차단 ${AdBlockFilterManager.size()} / 허용 ${AdBlockFilterManager.whitelistSize()}"
+                adblockStatus.text = getAdGuardStatus()
+                dnsStatus.text = getDnsStatus()
             }
         }
-        statusCard.addView(refreshBtn)
-        root.addView(statusCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, (8 * d).toInt(), 4, 0) })
+        statusCard.addView(refreshBtn, LinearLayout.LayoutParams(-1, (40 * d).toInt())
+            .apply { setMargins(0, (8 * d).toInt(), 0, 0) })
+        root.addView(statusCard, LinearLayout.LayoutParams(-1, -2)
+            .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
-        // ★ 안내 텍스트
         val hint = TextView(this).apply {
-            text = "※ 토글 변경 후에는 [연결 해제] → [연결]을 다시 눌러야 적용됩니다."
+            text = "※ 토글 변경 후 [연결 해제] → [연결] 다시 눌러야 적용됩니다."
             textSize = 10f
-            setTextColor(Color.parseColor("#666666"))
+            setTextColor(Color.parseColor("#888888"))
             setPadding(4, (8 * d).toInt(), 4, 0)
         }
         root.addView(hint)
+    }
+
+    private fun buildToggleCard(d: Float, title: String, desc: String, key: String): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.WHITE)
+        }
+        val sw = Switch(this).apply {
+            text = title
+            textSize = 14f
+            isChecked = FeatureFlags.isEnabled(context, key)
+            setOnCheckedChangeListener { _, isChecked ->
+                FeatureFlags.setEnabled(context, key, isChecked)
+                Toast.makeText(context, "VPN 재연결 시 적용됩니다", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val descTv = TextView(this).apply {
+            text = desc
+            textSize = 11f
+            setTextColor(Color.parseColor("#888888"))
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+        card.addView(sw)
+        card.addView(descTv)
+        return card
+    }
+
+    private fun getAdGuardStatus(): String {
+        if (!FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) return "🚫 광고 차단: OFF"
+        val blocked = AdBlockFilterManager.size()
+        val allowed = AdBlockFilterManager.whitelistSize()
+        return if (blocked == 0) "🚫 광고 차단: 필터 로딩 대기 중..."
+               else "🚫 광고 차단: 필터 ${blocked}개 / 게임 허용 ${allowed}개"
+    }
+
+    private fun getDnsStatus(): String {
+        return if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED))
+            "🛡️ DNS: 198.18.0.2 (활성)" else "🛡️ DNS: 비활성"
     }
 }

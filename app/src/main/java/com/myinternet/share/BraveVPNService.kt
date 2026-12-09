@@ -61,9 +61,7 @@ class BraveVPNService : VpnService() {
         )
         val flags = StringBuilder()
         if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS ")
-        if (FeatureFlags.isEnabled(this, FeatureFlags.FIREWALL_ENABLED)) flags.append("방화벽 ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
-        if (FeatureFlags.isEnabled(this, FeatureFlags.MULTIHOP_ENABLED)) flags.append("멀티홉 ")
 
         val n = Notification.Builder(this, "vpn")
             .setContentTitle("MyInternet VPN")
@@ -109,26 +107,21 @@ class BraveVPNService : VpnService() {
                 .addDnsServer("198.18.0.2")
                 .addDisallowedApplication(packageName)
 
-            // ★ 멀티홉 모드: 전체 라우팅 / 일반 모드: 사설 IP 제외
-            if (FeatureFlags.isEnabled(this, FeatureFlags.MULTIHOP_ENABLED)) {
-                builder.addRoute("0.0.0.0", 0)
-                AppLog.i("vpn", "멀티홉 모드: 전체 라우팅 활성")
-            } else {
-                for (i in 1..223) {
-                    if (i == 10 || i == 127) continue
-                    if (i == 172) {
-                        for (j in 0..255) {
-                            if (j in 16..31) continue
-                            builder.addRoute("172.$j.0.0", 16)
-                        }
-                    } else if (i == 192) {
-                        for (j in 0..255) {
-                            if (j == 168) continue
-                            builder.addRoute("192.$j.0.0", 16)
-                        }
-                    } else {
-                        builder.addRoute("$i.0.0.0", 8)
+            // 사설 IP(10/172.16-31/192.168) 제외한 공인 IP만 VPN 라우팅
+            for (i in 1..223) {
+                if (i == 10 || i == 127) continue
+                if (i == 172) {
+                    for (j in 0..255) {
+                        if (j in 16..31) continue
+                        builder.addRoute("172.$j.0.0", 16)
                     }
+                } else if (i == 192) {
+                    for (j in 0..255) {
+                        if (j == 168) continue
+                        builder.addRoute("192.$j.0.0", 16)
+                    }
+                } else {
+                    builder.addRoute("$i.0.0.0", 8)
                 }
             }
 
