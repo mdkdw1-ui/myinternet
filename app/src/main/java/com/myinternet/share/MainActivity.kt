@@ -1241,9 +1241,9 @@ class MainActivity : Activity() {
         root.addView(sectionLabel)
 
         root.addView(buildToggleCard(d, "🛡️ DNS 보호",
-            "hev mapdns를 통한 안전한 DNS (클라 재연결 시 적용)", FeatureFlags.DNS_ENABLED))
+            "hev mapdns를 통한 안전한 DNS (자동 적용)", FeatureFlags.DNS_ENABLED))
         root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
-            "광고/추적 도메인 차단 (서버 재시작 시 적용)", FeatureFlags.ADBLOCK_ENABLED))
+            "광고/추적 도메인 차단 (자동 적용)", FeatureFlags.ADBLOCK_ENABLED))
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1281,10 +1281,13 @@ class MainActivity : Activity() {
             .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
         val hint = TextView(this).apply {
-            text = "※ DNS 보호 → 클라 VPN 재연결 ([연결 해제] → [연결])\n" +
-                   "※ 광고 차단 → 서버 재시작 ([서버 중지] → [서버 시작])"
+            text = "✅ 토글 변경 시 자동 적용됩니다
+" +
+                   "  · 광고 차단: 서버 자동 재시작 (약 1초)
+" +
+                   "  · DNS 보호: VPN 자동 재연결 (약 1초)"
             textSize = 10f
-            setTextColor(Color.parseColor("#666666"))
+            setTextColor(Color.parseColor("#2E7D32"))
             setPadding(4, (8 * d).toInt(), 4, 0)
             setLineSpacing(0f, 1.3f)
         }
@@ -1303,7 +1306,7 @@ class MainActivity : Activity() {
             isChecked = FeatureFlags.isEnabled(context, key)
             setOnCheckedChangeListener { _, isChecked ->
                 FeatureFlags.setEnabled(context, key, isChecked)
-                Toast.makeText(context, "VPN 재연결 시 적용됩니다", Toast.LENGTH_SHORT).show()
+                applyFeatureChange(key, isChecked)
             }
         }
         val descTv = TextView(this).apply {
@@ -1328,5 +1331,58 @@ class MainActivity : Activity() {
     private fun getDnsStatus(): String {
         return if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED))
             "🛡️ DNS: 198.18.0.2 (활성)" else "🛡️ DNS: 비활성"
+    }
+
+    // ★ 토글 변경 시 자동 적용
+    private fun applyFeatureChange(key: String, enabled: Boolean) {
+        when (key) {
+            FeatureFlags.ADBLOCK_ENABLED -> {
+                // 광고 차단: 서버가 켜져 있으면 자동 재시작
+                if (ServerService.running) {
+                    Toast.makeText(this, "광고 차단 ${if (enabled) "ON" else "OFF"} → 서버 재시작 중...", Toast.LENGTH_SHORT).show()
+                    uiHandler.postDelayed({
+                        // 서버 중지
+                        try {
+                            startService(Intent(this@MainActivity, ServerService::class.java).setAction("stop"))
+                            stopService(Intent(this@MainActivity, ServerService::class.java))
+                        } catch (_: Throwable) {}
+                        // 1초 후 서버 재시작
+                        uiHandler.postDelayed({
+                            try {
+                                val srvIntent = Intent(this@MainActivity, ServerService::class.java)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    startForegroundService(srvIntent)
+                                } else {
+                                    startService(srvIntent)
+                                }
+                                Toast.makeText(this@MainActivity, "서버 재시작됨 (광고 차단 적용)", Toast.LENGTH_SHORT).show()
+                            } catch (t: Throwable) {
+                                Toast.makeText(this@MainActivity, "서버 재시작 실패: ${t.message}", Toast.LENGTH_LONG).show()
+                            }
+                            refresh()
+                        }, 1000)
+                    }, 300)
+                } else {
+                    Toast.makeText(this, "광고 차단 ${if (enabled) "ON" else "OFF"} → 다음 서버 시작 시 적용", Toast.LENGTH_SHORT).show()
+                }
+            }
+            FeatureFlags.DNS_ENABLED -> {
+                // DNS: 클라 VPN이 켜져 있으면 자동 재연결
+                if (BraveVPNService.running) {
+                    Toast.makeText(this, "DNS ${if (enabled) "ON" else "OFF"} → VPN 재연결 중...", Toast.LENGTH_SHORT).show()
+                    val host = hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+                    stopClientSafely(silent = true)
+                    uiHandler.postDelayed({
+                        if (host.isNotEmpty()) {
+                            selectedMode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
+                            pendingNetwork = null
+                            requestVpnPermissionAndStart(host)
+                        }
+                    }, 800)
+                } else {
+                    Toast.makeText(this, "DNS ${if (enabled) "ON" else "OFF"} → 다음 VPN 연결 시 적용", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 }
