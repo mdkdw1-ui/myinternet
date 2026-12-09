@@ -1281,10 +1281,8 @@ class MainActivity : Activity() {
             .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
         val hint = TextView(this).apply {
-            text = "✅ 토글 변경 시 자동 적용됩니다
-" +
-                   "  · 광고 차단: 서버 자동 재시작 (약 1초)
-" +
+            text = "✅ 토글 변경 시 자동 적용됩니다\n" +
+                   "  · 광고 차단: 서버 자동 재시작 (약 1초)\n" +
                    "  · DNS 보호: VPN 자동 재연결 (약 1초)"
             textSize = 10f
             setTextColor(Color.parseColor("#2E7D32"))
