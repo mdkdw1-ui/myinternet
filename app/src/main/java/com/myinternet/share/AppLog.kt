@@ -2,7 +2,6 @@ package com.myinternet.share
 
 import android.content.Context
 import android.os.Build
-import android.os.Process
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -81,7 +80,7 @@ object AppLog {
 
     fun buildDiagReport(): String {
         val sb = StringBuilder()
-        sb.append("pid=").append(Process.myPid())
+        sb.append("pid=").append(android.os.Process.myPid())
             .append(" sdk=").append(Build.VERSION.SDK_INT).append('\n')
         sb.append("vpn: running=").append(BraveVPNService.running)
             .append(" mode=").append(BraveVPNService.currentActiveMode.ifEmpty { "-" })
