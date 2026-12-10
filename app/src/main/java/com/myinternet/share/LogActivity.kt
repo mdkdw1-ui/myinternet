@@ -16,7 +16,7 @@ class LogActivity : Activity() {
     private lateinit var tv: TextView
     private lateinit var scroll: ScrollView
     private var text = ""
-    private var isLoading = false // ★ 연타 방지 플래그
+    @Volatile private var isLoading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,7 +35,13 @@ class LogActivity : Activity() {
         btn("새로고침") { load() }
         btn("복사") { copy() }
         btn("공유") { share() }
-        btn("지우기") { AppLog.clear(this); load() }
+        btn("지우기") {
+            AppLog.clear(this) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) load()
+                }
+            }
+        }
         root.addView(row)
 
         tv = TextView(this).apply {
@@ -50,22 +56,31 @@ class LogActivity : Activity() {
     }
 
     private fun load() {
-        if (isLoading) return // ★ 이미 로딩 중이면 무시
+        if (isLoading) return
         isLoading = true
         tv.text = "불러오는 중..."
         Thread {
-            val sb = StringBuilder()
-            sb.append("=== app.log ===\n").append(AppLog.readFile(this, "app.log"))
-            sb.append("\n=== hev.log ===\n").append(AppLog.readFile(this, "hev.log"))
-            sb.append("\n=== crash 버퍼 ===\n").append(AppLog.readCrashBuffer())
-            sb.append("\n=== logcat (이 앱) ===\n").append(AppLog.readLogcat())
-            text = sb.toString().takeLast(200_000)
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    tv.text = text
-                    scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            try {
+                val sb = StringBuilder()
+                sb.append("=== app.log ===\n").append(AppLog.readFile(this, "app.log"))
+                sb.append("\n=== hev.log ===\n").append(AppLog.readFile(this, "hev.log"))
+                sb.append("\n=== crash 버퍼 ===\n").append(AppLog.readCrashBuffer())
+                sb.append("\n=== logcat (이 앱) ===\n").append(AppLog.readLogcat())
+                text = sb.toString().takeLast(200_000)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        tv.text = text
+                        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                    }
                 }
-                isLoading = false // ★ 로딩 완료
+            } catch (t: Throwable) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        tv.text = "로그 불러오기 실패: ${t.message}"
+                    }
+                }
+            } finally {
+                isLoading = false
             }
         }.start()
     }

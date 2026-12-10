@@ -4,8 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import java.net.Inet4Address
 import java.io.File
+import java.net.Inet4Address
 
 object NetUtil {
     const val FALLBACK = "192.168.43.1"
@@ -20,9 +20,9 @@ object NetUtil {
             }
             for (la in lp.linkAddresses) {
                 val a = la.address
-                if (a is Inet4Address) {
+                if (a is Inet4Address && !a.isLoopbackAddress) {
                     val b = a.address
-                    return "\${b[0].toInt() and 255}.\${b[1].toInt() and 255}.\${b[2].toInt() and 255}.1"
+                    return "${b[0].toInt() and 255}.${b[1].toInt() and 255}.${b[2].toInt() and 255}.1"
                 }
             }
         } catch (_: Throwable) {}
@@ -43,9 +43,9 @@ object NetUtil {
                 }
                 for (la in lp.linkAddresses) {
                     val a = la.address
-                    if (a is Inet4Address) {
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
                         val b = a.address
-                        return "\${b[0].toInt() and 255}.\${b[1].toInt() and 255}.\${b[2].toInt() and 255}.1"
+                        return "${b[0].toInt() and 255}.${b[1].toInt() and 255}.${b[2].toInt() and 255}.1"
                     }
                 }
             }
@@ -53,7 +53,10 @@ object NetUtil {
         return FALLBACK
     }
 
-    fun saveWgConf(ctx: Context, conf: String) { File(ctx.filesDir, "wg.conf").writeText(conf) }
+    fun saveWgConf(ctx: Context, conf: String) {
+        File(ctx.filesDir, "wg.conf").writeText(conf)
+    }
+
     fun loadWgConf(ctx: Context): String {
         val f = File(ctx.filesDir, "wg.conf")
         return if (f.exists()) f.readText() else ""

@@ -5,20 +5,24 @@ import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.*
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class Socks5Server(private val port: Int) {
+    private data class DnsEntry(val addrs: List<InetAddress>, val expiresAt: Long)
+
     private var server: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
     private val connectionLimit = java.util.concurrent.Semaphore(300)
-    private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
     @Volatile private var running = false
     val activeConnections = AtomicInteger(0)
 
-    private val dnsCache = object : LinkedHashMap<String, List<InetAddress>>(200, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<InetAddress>>?): Boolean {
+    private val dnsCache = object : LinkedHashMap<String, DnsEntry>(200, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DnsEntry>?): Boolean {
             return size > 1000
         }
     }
@@ -58,6 +62,13 @@ class Socks5Server(private val port: Int) {
             }
             activeSockets.clear()
         } catch (_: Exception) {}
+        try {
+            for (ds in activeDatagrams) {
+                try { ds.close() } catch (_: Exception) {}
+            }
+            activeDatagrams.clear()
+        } catch (_: Exception) {}
+        try { pool.shutdownNow() } catch (_: Exception) {}
     }
 
     private fun handle(c: Socket) {
@@ -119,12 +130,18 @@ class Socks5Server(private val port: Int) {
     }
 
     private fun resolve(host: String): List<InetAddress> {
+        val now = System.currentTimeMillis()
         synchronized(dnsCache) {
-            dnsCache[host]?.let { return it }
+            val cached = dnsCache[host]
+            if (cached != null && cached.expiresAt > now) {
+                return cached.addrs
+            }
         }
         val list = InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
         if (list.isNotEmpty()) {
-            synchronized(dnsCache) { dnsCache[host] = list }
+            synchronized(dnsCache) {
+                dnsCache[host] = DnsEntry(list, now + 300_000L)
+            }
         }
         return list
     }
@@ -132,7 +149,6 @@ class Socks5Server(private val port: Int) {
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
         if (host.startsWith("198.18.")) { reply(o, 5); return }
 
-        // ★ AdGuard: TCP CONNECT 단계에서 광고 도메인 차단 (게임은 자동 허용)
         try {
             if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
                 if (AdBlockFilterManager.isBlocked(host)) {
@@ -142,6 +158,7 @@ class Socks5Server(private val port: Int) {
                 }
             }
         } catch (_: Throwable) {}
+
         var r: Socket? = null
         var err: Exception? = null
         val startTime = System.currentTimeMillis()
@@ -183,13 +200,29 @@ class Socks5Server(private val port: Int) {
         }
         try { i.copyTo(rs.getOutputStream(), 65536) } catch (_: Exception) {}
         try { rs.shutdownOutput() } catch (_: Exception) {}
-        t.join(3000)
+        try { rs.soTimeout = 30000 } catch (_: Exception) {}
+        t.join(30000)
         activeSockets.remove(rs)
         try { rs.close() } catch (_: Exception) {}
     }
 
+    private fun sameAddress(a: InetAddress, b: InetAddress): Boolean {
+        fun norm(addr: InetAddress): ByteArray {
+            val bytes = addr.address
+            if (bytes.size == 16 &&
+                bytes.sliceArray(0..9).all { it.toInt() == 0 } &&
+                bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
+            ) {
+                return bytes.sliceArray(12..15)
+            }
+            return bytes
+        }
+        return norm(a).contentEquals(norm(b))
+    }
+
     private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
         val us = DatagramSocket(0)
+        activeDatagrams.add(us)
         try { us.soTimeout = 60000 } catch (_: Exception) {}
 
         val bnd = if (c.localAddress is Inet4Address) ByteArray(4) else ByteArray(16)
@@ -210,42 +243,58 @@ class Socks5Server(private val port: Int) {
             var clientPort = -1
             var lastActive = System.currentTimeMillis()
             try {
-                while (true) {
+                while (running && !us.isClosed) {
                     p.setData(buf, hdr, buf.size - hdr)
                     try {
                         us.receive(p)
                         lastActive = System.currentTimeMillis()
-                    } catch (e: SocketTimeoutException) {
+                    } catch (_: SocketTimeoutException) {
                         if (System.currentTimeMillis() - lastActive > 60000) break
                         continue
                     }
 
                     val len = p.length
-                    if (p.address == clientAddr && (clientPort == -1 || p.port == clientPort)) {
+                    val end = hdr + len
+                    if (sameAddress(p.address, clientAddr) && (clientPort == -1 || p.port == clientPort)) {
                         clientPort = p.port
                         if (len < 10 || buf[hdr + 2].toInt() != 0) continue
                         var idx = hdr + 3
-                        val at = buf[idx++].toInt()
+                        if (idx >= end) continue
+                        val at = buf[idx++].toInt() and 255
                         val dst: InetAddress = when (at) {
-                            1 -> { val a = buf.copyOfRange(idx, idx + 4); idx += 4; InetAddress.getByAddress(a) }
-                            4 -> { val a = buf.copyOfRange(idx, idx + 16); idx += 16; InetAddress.getByAddress(a) }
+                            1 -> {
+                                if (idx + 6 > end) continue
+                                val a = buf.copyOfRange(idx, idx + 4)
+                                idx += 4
+                                InetAddress.getByAddress(a)
+                            }
+                            4 -> {
+                                if (idx + 18 > end) continue
+                                val a = buf.copyOfRange(idx, idx + 16)
+                                idx += 16
+                                InetAddress.getByAddress(a)
+                            }
                             3 -> {
+                                if (idx + 1 > end) continue
                                 val l = buf[idx++].toInt() and 255
+                                if (idx + l + 2 > end) continue
                                 val h = String(buf, idx, l)
                                 idx += l
-                                try { resolve(h).first() } catch (e: Exception) { continue }
+                                try { resolve(h).first() } catch (_: Exception) { continue }
                             }
                             else -> continue
                         }
+                        if (idx + 2 > end) continue
                         val dp = ((buf[idx].toInt() and 255) shl 8) or (buf[idx + 1].toInt() and 255)
                         idx += 2
-                        sp.setData(buf, idx, hdr + len - idx)
+                        sp.setData(buf, idx, end - idx)
                         sp.address = dst
                         sp.port = dp
                         us.send(sp)
                     } else if (clientPort != -1) {
                         val a = p.address.address
                         val hl = 4 + a.size + 2
+                        if (hl > hdr || len > buf.size - hdr) continue
                         val st = hdr - hl
                         buf[st] = 0; buf[st + 1] = 0; buf[st + 2] = 0
                         buf[st + 3] = (if (a.size == 4) 1 else 4).toByte()
@@ -260,10 +309,12 @@ class Socks5Server(private val port: Int) {
                 }
             } catch (_: Exception) {
             } finally {
+                activeDatagrams.remove(us)
                 try { us.close() } catch (_: Exception) {}
             }
         }
         try { while (i.read() >= 0) { } } catch (_: Exception) {}
+        activeDatagrams.remove(us)
         try { us.close() } catch (_: Exception) {}
     }
 }

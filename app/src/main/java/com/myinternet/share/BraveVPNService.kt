@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
@@ -26,10 +25,13 @@ class BraveVPNService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
             stopTunnel()
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+            else @Suppress("DEPRECATION") stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
         }
 
+        lastError = ""
         promoteForeground()
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -40,12 +42,15 @@ class BraveVPNService : VpnService() {
         if (host.isNullOrBlank()) {
             host = detectGatewayHost()
             if (host.isNullOrBlank()) {
-                stopTunnel(); stopSelf(); return START_NOT_STICKY
+                lastError = "서버 호스트 IP를 찾을 수 없습니다."
+                stopTunnel()
+                if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
         prefs.edit().putString(KEY_HOST, host).putString(KEY_MODE, mode).apply()
 
-        // AdGuard 필터 로드 (토글 ON일 때만)
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) {
             thread(isDaemon = true) { AdBlockFilterManager.load(this) }
         }
@@ -62,10 +67,11 @@ class BraveVPNService : VpnService() {
         val flags = StringBuilder()
         if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
+        if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
 
         val n = Notification.Builder(this, "vpn")
             .setContentTitle("MyInternet VPN")
-            .setContentText("활성: ${flags.toString().trim()}")
+            .setContentText("활성: ${flags.toString().trim().ifEmpty { "기본" }}")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
             .build()
@@ -105,7 +111,9 @@ class BraveVPNService : VpnService() {
                 .setMtu(1280)
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
-                .addDisallowedApplication(packageName)
+
+            // ★ 앱별 방화벽 규칙 적용 (허용/차단 모드)
+            FirewallManager.applyToVpnBuilder(this, builder)
 
             // 사설 IP(10/172.16-31/192.168) 제외한 공인 IP만 VPN 라우팅
             for (i in 1..223) {
@@ -126,6 +134,7 @@ class BraveVPNService : VpnService() {
             }
 
             val fd = builder.establish() ?: run {
+                lastError = "VPN 인터페이스 생성 실패 (권한 확인 필요)"
                 AppLog.e("vpn", "establish 실패")
                 stopSelf()
                 return
@@ -158,50 +167,85 @@ class BraveVPNService : VpnService() {
                 """.trimIndent() + "\n"
             )
 
-            if (!TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)) {
+            val ok = synchronized(jniLock) {
+                TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)
+            }
+            if (!ok) {
+                lastError = "hev 터널 시작 실패"
                 AppLog.e("vpn", "TProxyStartService 실패")
-                stopTunnel(); stopSelf(); return
+                stopTunnel()
+                stopSelf()
+                return
             }
             started = true
             running = true
             currentActiveMode = mode
-            AppLog.i("vpn", "터널 시작: host=$host mode=$mode")
+            lastError = ""
+            AppLog.i("vpn", "터널 시작: host=$host mode=$mode fw=${FirewallManager.summaryText(this)}")
             startStats()
         } catch (t: Throwable) {
+            lastError = t.message ?: t.javaClass.simpleName
             AppLog.e("vpn", "터널 시작 실패", t)
-            stopTunnel(); stopSelf()
+            stopTunnel()
+            stopSelf()
         }
     }
 
     private fun startStats() {
         statsThread = thread(isDaemon = true) {
             try {
-                while (!Thread.currentThread().isInterrupted) {
+                while (!Thread.currentThread().isInterrupted && running) {
                     Thread.sleep(5000)
-                    val s = TProxyService.TProxyGetStats()
+                    val s = getStatsSafe() ?: continue
                     if (s.size >= 4) AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
                 }
-            } catch (_: InterruptedException) {} catch (_: Throwable) {}
+            } catch (_: InterruptedException) {
+            } catch (_: Throwable) {}
         }
     }
 
     private fun stopTunnel() {
-        statsThread?.interrupt(); statsThread = null
+        statsThread?.interrupt()
+        statsThread = null
+        running = false
+        currentActiveMode = ""
         if (started) {
             started = false
-            try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+            synchronized(jniLock) {
+                try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+            }
             try { Thread.sleep(250) } catch (_: Exception) {}
         }
-        running = false; currentActiveMode = ""
         try { pfd?.close() } catch (_: Exception) {}
         pfd = null
     }
 
-    override fun onRevoke() { stopTunnel(); stopSelf() }
-    override fun onDestroy() { stopTunnel(); super.onDestroy() }
+    override fun onRevoke() {
+        stopTunnel()
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        stopTunnel()
+        super.onDestroy()
+    }
 
     companion object {
+        private val jniLock = Any()
         @Volatile var running = false
         @Volatile var currentActiveMode = ""
+        @Volatile var lastError = ""
+
+        fun getStatsSafe(): LongArray? {
+            if (!running) return null
+            return synchronized(jniLock) {
+                if (!running) return@synchronized null
+                try {
+                    TProxyService.TProxyGetStats()
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
     }
 }

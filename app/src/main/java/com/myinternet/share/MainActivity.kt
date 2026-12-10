@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.ConnectivityManager
@@ -19,7 +20,7 @@ import android.view.View
 import android.widget.*
 import com.google.zxing.integration.android.IntentIntegrator
 import com.google.zxing.integration.android.IntentResult
-import hev.htproxy.TProxyService
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var hostEt: EditText
@@ -33,6 +34,7 @@ class MainActivity : Activity() {
     private lateinit var btnExitApp: Button
     private lateinit var qrView: ImageView
     private lateinit var statsText: TextView
+    private var firewallStatusTv: TextView? = null
 
     private var lastQr = ""
     private var isConnecting = false
@@ -58,15 +60,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        try {
-            val prep = VpnService.prepare(this)
-            if (prep != null) {
-                @Suppress("DEPRECATION")
-                startActivityForResult(prep, 999)
-            }
-        } catch (_: Throwable) {}
-
         requestNecessaryPermissions()
         buildPremiumUI()
         startStatsUpdater()
@@ -83,6 +76,7 @@ class MainActivity : Activity() {
                 hostEt.setText(detected)
             }
         }
+        firewallStatusTv?.text = FirewallManager.summaryText(this)
         refresh()
     }
 
@@ -97,7 +91,10 @@ class MainActivity : Activity() {
         }
 
         perms += Manifest.permission.CAMERA
-        requestPermissions(perms.toTypedArray(), 1)
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), 1)
+        }
     }
 
     private fun buildPremiumUI() {
@@ -410,29 +407,10 @@ class MainActivity : Activity() {
                 setOnClickListener { f() }
             }
 
-        utilRow.addView(
-            utilBtn("로그") {
-                startActivity(Intent(this, LogActivity::class.java))
-            }
-        )
-
-        utilRow.addView(
-            utilBtn("VPN 설정") {
-                fallbackToSystemVpnSettings()
-            }
-        )
-
-        utilRow.addView(
-            utilBtn("와이파이") {
-                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
-            }
-        )
-
-        utilRow.addView(
-            utilBtn("연결 테스트") {
-                runTest(hostEt.text.toString().trim())
-            }
-        )
+        utilRow.addView(utilBtn("로그") { startActivity(Intent(this, LogActivity::class.java)) })
+        utilRow.addView(utilBtn("VPN 설정") { fallbackToSystemVpnSettings() })
+        utilRow.addView(utilBtn("와이파이") { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) })
+        utilRow.addView(utilBtn("연결 테스트") { runTest(hostEt.text.toString().trim()) })
 
         root.addView(
             utilRow,
@@ -459,29 +437,31 @@ class MainActivity : Activity() {
 
         try {
             LocalHotspot.stop()
-
-            startService(
-                Intent(this, ServerService::class.java).setAction("stop")
-            )
             stopService(Intent(this, ServerService::class.java))
-
             stopClientSafely(silent = true)
-
-            startService(
-                Intent(this, WireGuardService::class.java).setAction("stop")
-            )
-            stopService(Intent(this, WireGuardService::class.java))
+            if (WireGuardService.running) {
+                startService(Intent(this, WireGuardService::class.java).setAction("stop"))
+            } else {
+                stopService(Intent(this, WireGuardService::class.java))
+            }
         } catch (_: Throwable) {}
 
-        uiHandler.postDelayed({
-            try {
-                finishAndRemoveTask()
-            } catch (_: Throwable) {
-                finish()
+        var tries = 0
+        fun checkAndKill() {
+            val busy = BraveVPNService.running || WireGuardService.running || ServerService.running
+            if (!busy || tries >= 6) {
+                try {
+                    finishAndRemoveTask()
+                } catch (_: Throwable) {
+                    finish()
+                }
+                android.os.Process.killProcess(android.os.Process.myPid())
+            } else {
+                tries++
+                uiHandler.postDelayed({ checkAndKill() }, 250)
             }
-
-            android.os.Process.killProcess(android.os.Process.myPid())
-        }, 500)
+        }
+        uiHandler.postDelayed({ checkAndKill() }, 300)
     }
 
     private fun startStatsUpdater() {
@@ -491,9 +471,8 @@ class MainActivity : Activity() {
                     refresh()
 
                     if (BraveVPNService.running) {
-                        val stats = TProxyService.TProxyGetStats()
-
-                        if (stats.size >= 4) {
+                        val stats = BraveVPNService.getStatsSafe()
+                        if (stats != null && stats.size >= 4) {
                             val tx = stats[1]
                             val rx = stats[3]
 
@@ -502,15 +481,8 @@ class MainActivity : Activity() {
 
                             fun formatBytes(b: Long): String {
                                 if (b < 1024) return "${b}B"
-
-                                if (b < 1024 * 1024) {
-                                    return String.format("%.1fKB", b / 1024.0)
-                                }
-
-                                return String.format(
-                                    "%.1fMB",
-                                    b / (1024.0 * 1024.0)
-                                )
+                                if (b < 1024 * 1024) return String.format("%.1fKB", b / 1024.0)
+                                return String.format("%.1fMB", b / (1024.0 * 1024.0))
                             }
 
                             statsText.text =
@@ -519,18 +491,20 @@ class MainActivity : Activity() {
                             lastTx = tx
                             lastRx = rx
                         }
-                    } else if (ServerService.running) {
-                        val adblockInfo = if (FeatureFlags.isEnabled(this@MainActivity, FeatureFlags.ADBLOCK_ENABLED))
-                            " | 광고차단:${AdBlockFilterManager.size()}" else ""
-                        val wgInfo =
-                            if (WireGuardService.running) " | WG 활성" else ""
-
-                        statsText.text =
-                            "접속 중인 클라이언트: ${ServerService.activeClientCount}대$wgInfo"
-                    } else if (WireGuardService.running) {
-                        statsText.text = "WireGuard VPN 작동 중"
                     } else {
-                        statsText.text = "속도: - | 데이터: -"
+                        if (BraveVPNService.lastError.isNotEmpty() && !isConnecting) {
+                            updateStatus("VPN 연결 실패", BraveVPNService.lastError, Color.RED)
+                        }
+                        if (ServerService.running) {
+                            val adblockInfo = if (FeatureFlags.isEnabled(this@MainActivity, FeatureFlags.ADBLOCK_ENABLED))
+                                " | 광고차단:${AdBlockFilterManager.size()}" else ""
+                            val wgInfo = if (WireGuardService.running) " | WG 활성" else ""
+                            statsText.text = "접속 세션: ${ServerService.activeClientCount}개$adblockInfo$wgInfo"
+                        } else if (WireGuardService.running) {
+                            statsText.text = "WireGuard VPN 작동 중"
+                        } else {
+                            statsText.text = "속도: - | 데이터: -"
+                        }
                     }
                 } catch (_: Throwable) {}
 
@@ -541,44 +515,27 @@ class MainActivity : Activity() {
 
     private fun connectClientMode(mode: String) {
         if (WireGuardService.running) {
-            Toast.makeText(
-                this,
-                "WireGuard를 먼저 끄세요.",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "WireGuard를 먼저 끄세요.", Toast.LENGTH_SHORT).show()
             return
         }
 
         val host = hostEt.text.toString().trim().ifEmpty {
-            NetUtil.serverHost(this).also {
-                hostEt.setText(it)
-            }
+            NetUtil.serverHost(this).also { hostEt.setText(it) }
         }
 
         if (host.isEmpty()) {
-            Toast.makeText(
-                this,
-                "서버 IP를 입력하세요",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "서버 IP를 입력하세요", Toast.LENGTH_SHORT).show()
             return
         }
 
         if (BraveVPNService.running) {
-            updateStatus(
-                "모드 전환 중...",
-                "기존 연결을 안전하게 해제하는 중",
-                Color.parseColor("#F57C00")
-            )
-
+            updateStatus("모드 전환 중...", "기존 연결을 안전하게 해제하는 중", Color.parseColor("#F57C00"))
             stopClientSafely(silent = true)
-
             uiHandler.postDelayed({
                 selectedMode = mode
                 pendingNetwork = null
                 requestVpnPermissionAndStart(host)
             }, 700)
-
             return
         }
 
@@ -589,11 +546,7 @@ class MainActivity : Activity() {
 
     private fun startQrScanLegacy() {
         if (BraveVPNService.running) {
-            Toast.makeText(
-                this,
-                "VPN 연결 중에는 QR 스캔 불가. 먼저 연결 해제하세요.",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "VPN 연결 중에는 QR 스캔 불가. 먼저 연결 해제하세요.", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -609,13 +562,11 @@ class MainActivity : Activity() {
         try {
             if (!qrText.startsWith("WIFI:")) {
                 val host = qrText.trim()
-
                 if (host.matches(Regex("^[0-9.]+(:[0-9]+)?$"))) {
                     hostEt.setText(host.substringBefore(":"))
                     connectClientMode("udp")
                     return
                 }
-
                 updateStatus("QR 오류", "Wi-Fi QR이 아닙니다.", Color.RED)
                 return
             }
@@ -640,81 +591,52 @@ class MainActivity : Activity() {
                 Color.parseColor("#F57C00")
             )
 
-            Toast.makeText(
-                this,
-                "비밀번호가 클립보드에 복사되었습니다.",
-                Toast.LENGTH_LONG
-            ).show()
-
-            val cm =
-                getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-
-            cm.setPrimaryClip(
-                android.content.ClipData.newPlainText("wifi", pass)
-            )
-
+            Toast.makeText(this, "비밀번호가 클립보드에 복사되었습니다.", Toast.LENGTH_LONG).show()
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("wifi", pass))
             startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
         } catch (t: Throwable) {
-            updateStatus(
-                "QR 오류",
-                t.message ?: "해석 실패",
-                Color.RED
-            )
+            updateStatus("QR 오류", t.message ?: "해석 실패", Color.RED)
         }
     }
 
     private fun startServerMode() {
         if (ServerService.running) {
             LocalHotspot.stop()
-
-            startService(
-                Intent(this, ServerService::class.java).setAction("stop")
-            )
             stopService(Intent(this, ServerService::class.java))
-
             qrView.visibility = View.GONE
-
-            updateStatus(
-                "대기 중",
-                "서버 중지됨",
-                Color.parseColor("#333333")
-            )
+            updateStatus("대기 중", "서버 중지됨", Color.parseColor("#333333"))
         } else {
-            updateStatus(
-                "서버 시작 중...",
-                "핫스팟 활성화 중",
-                Color.parseColor("#F57C00")
-            )
-
+            updateStatus("서버 시작 중...", "핫스팟 활성화 중", Color.parseColor("#F57C00"))
             LocalHotspot.start(
                 this,
                 onStoppedUi = {
-                    runOnUiThread { refresh() }
+                    runOnUiThread {
+                        qrView.visibility = View.GONE
+                        if (ServerService.running) {
+                            stopService(Intent(this, ServerService::class.java))
+                        }
+                        updateStatus("대기 중", "핫스팟이 종료되어 서버를 중지했습니다.", Color.parseColor("#666666"))
+                        refresh()
+                    }
                 }
             ) { ok ->
                 if (ok) {
                     try {
                         val srvIntent = Intent(this, ServerService::class.java)
-
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             startForegroundService(srvIntent)
                         } else {
                             startService(srvIntent)
                         }
-
                         updateStatus(
                             "서버 실행 중",
                             "SSID: ${LocalHotspot.ssid}\nPW: ${LocalHotspot.pass}",
                             Color.parseColor("#1565C0")
                         )
-
                         showQr()
                     } catch (t: Throwable) {
-                        updateStatus(
-                            "오류",
-                            t.message ?: "실패",
-                            Color.RED
-                        )
+                        updateStatus("오류", t.message ?: "실패", Color.RED)
                     }
                 } else {
                     updateStatus(
@@ -723,48 +645,31 @@ class MainActivity : Activity() {
                         Color.RED
                     )
                 }
-
                 refresh()
             }
         }
-
         refresh()
     }
 
     private fun startWireGuard() {
         val conf = wgConfEt?.text?.toString()?.trim() ?: ""
 
-        if (
-            conf.isEmpty() ||
-            !conf.contains("[Interface]") ||
-            !conf.contains("[Peer]")
-        ) {
-            Toast.makeText(
-                this,
-                "client.conf 전체를 붙여넣으세요",
-                Toast.LENGTH_SHORT
-            ).show()
+        if (conf.isEmpty() || !conf.contains("[Interface]") || !conf.contains("[Peer]")) {
+            Toast.makeText(this, "client.conf 전체를 붙여넣으세요", Toast.LENGTH_SHORT).show()
             return
         }
 
         if (BraveVPNService.running) {
-            Toast.makeText(
-                this,
-                "클라이언트 VPN을 먼저 끄세요",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "클라이언트 VPN을 먼저 끄세요", Toast.LENGTH_SHORT).show()
             return
         }
 
         try {
             NetUtil.saveWgConf(this, conf)
-
             val f = java.io.File(filesDir, "wg.conf")
             val prep = VpnService.prepare(this)
-
             if (prep != null) {
                 pendingHost = "WG"
-
                 @Suppress("DEPRECATION")
                 startActivityForResult(prep, 101)
             } else {
@@ -772,25 +677,15 @@ class MainActivity : Activity() {
             }
         } catch (t: Throwable) {
             AppLog.e("ui", "WireGuard 시작 준비 실패", t)
-
-            Toast.makeText(
-                this,
-                "오류: ${t.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, "오류: ${t.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun reallyStartWg(confPath: String) {
         try {
             val f = java.io.File(confPath)
-
             if (!f.exists() || f.length() < 50) {
-                Toast.makeText(
-                    this,
-                    "conf 파일이 비어있습니다",
-                    Toast.LENGTH_LONG
-                ).show()
+                Toast.makeText(this, "conf 파일이 비어있습니다", Toast.LENGTH_LONG).show()
                 return
             }
 
@@ -804,55 +699,34 @@ class MainActivity : Activity() {
                 startService(wgIntent)
             }
 
-            updateStatus(
-                "WireGuard 연결 중...",
-                "핸드셰이크 대기",
-                Color.parseColor("#F57C00")
-            )
-
+            updateStatus("WireGuard 연결 중...", "핸드셰이크 대기", Color.parseColor("#F57C00"))
             refresh()
 
             uiHandler.postDelayed({
                 if (WireGuardService.running) {
-                    updateStatus(
-                        "WireGuard 연결됨",
-                        "S24+ 외부 IP 변경 적용됨",
-                        Color.parseColor("#6A1B9A")
-                    )
+                    updateStatus("WireGuard 연결됨", "S24+ 외부 IP 변경 적용됨", Color.parseColor("#6A1B9A"))
                 } else {
-                    updateStatus(
-                        "WireGuard 실패",
-                        "로그 확인 필요",
-                        Color.RED
-                    )
+                    val err = WireGuardService.lastError.ifEmpty { "로그 확인 필요" }
+                    updateStatus("WireGuard 실패", err, Color.RED)
                 }
-
                 refresh()
             }, 3000)
         } catch (t: Throwable) {
             AppLog.e("ui", "WireGuard 서비스 시작 실패", t)
-
-            Toast.makeText(
-                this,
-                "서비스 시작 실패: ${t.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, "서비스 시작 실패: ${t.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun stopWireGuard() {
         try {
-            startService(
-                Intent(this, WireGuardService::class.java).setAction("stop")
-            )
+            if (WireGuardService.running) {
+                startService(Intent(this, WireGuardService::class.java).setAction("stop"))
+            } else {
+                stopService(Intent(this, WireGuardService::class.java))
+            }
         } catch (_: Throwable) {}
 
-        updateStatus(
-            "대기 중",
-            "WireGuard 해제됨",
-            Color.parseColor("#333333")
-        )
-
+        updateStatus("대기 중", "WireGuard 해제됨", Color.parseColor("#333333"))
         uiHandler.postDelayed({ refresh() }, 500)
     }
 
@@ -861,25 +735,13 @@ class MainActivity : Activity() {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)
 
-            val stopIntent =
-                Intent(this, BraveVPNService::class.java).setAction("stop")
-
-            startService(stopIntent)
             stopService(Intent(this, BraveVPNService::class.java))
 
-            val cm =
-                getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-
-            try {
-                cm.bindProcessToNetwork(null)
-            } catch (_: Throwable) {}
-
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            try { cm.bindProcessToNetwork(null) } catch (_: Throwable) {}
             wifiCallback?.let {
-                try {
-                    cm.unregisterNetworkCallback(it)
-                } catch (_: Throwable) {}
+                try { cm.unregisterNetworkCallback(it) } catch (_: Throwable) {}
             }
-
             wifiCallback = null
             pendingNetwork = null
 
@@ -892,17 +754,8 @@ class MainActivity : Activity() {
             lastRx = 0L
 
             if (!silent) {
-                updateStatus(
-                    "대기 중",
-                    "VPN 연결이 완전히 해제되었습니다.",
-                    Color.parseColor("#455A64")
-                )
-
-                Toast.makeText(
-                    this,
-                    "연결 해제 완료",
-                    Toast.LENGTH_SHORT
-                ).show()
+                updateStatus("대기 중", "VPN 연결이 완전히 해제되었습니다.", Color.parseColor("#455A64"))
+                Toast.makeText(this, "연결 해제 완료", Toast.LENGTH_SHORT).show()
             }
 
             uiHandler.postDelayed({ refresh() }, 350)
@@ -913,7 +766,6 @@ class MainActivity : Activity() {
 
     private fun requestVpnPermissionAndStart(host: String) {
         if (isConnecting) return
-
         isConnecting = true
 
         updateStatus(
@@ -921,17 +773,14 @@ class MainActivity : Activity() {
             "${selectedMode.uppercase()} 모드로 연결 시도",
             Color.parseColor("#F57C00")
         )
-
         refresh()
 
         uiHandler.removeCallbacks(timeoutRunnable)
         uiHandler.postDelayed(timeoutRunnable, 15000)
 
         val prep = VpnService.prepare(this)
-
         if (prep != null) {
             pendingHost = host
-
             @Suppress("DEPRECATION")
             startActivityForResult(prep, 100)
         } else {
@@ -948,9 +797,7 @@ class MainActivity : Activity() {
                 .putExtra("host", host)
                 .putExtra("mode", selectedMode)
 
-            pendingNetwork?.let {
-                intent.putExtra("network", it)
-            }
+            pendingNetwork?.let { intent.putExtra("network", it) }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent)
@@ -966,31 +813,21 @@ class MainActivity : Activity() {
             lastTx = 0L
             lastRx = 0L
 
-            val modeText =
-                if (selectedMode == "tcp") {
-                    "TCP 모드 (쇼핑/웹용)"
-                } else {
-                    "UDP 모드 (게임용)"
+            val modeText = if (selectedMode == "tcp") "TCP 모드 (쇼핑/웹용)" else "UDP 모드 (게임용)"
+            updateStatus("클라이언트 연결 중...", "서버 $host | $modeText", Color.parseColor("#F57C00"))
+
+            uiHandler.postDelayed({
+                if (BraveVPNService.running) {
+                    updateStatus("클라이언트 연결됨", "서버 $host | $modeText", Color.parseColor("#2E7D32"))
+                } else if (BraveVPNService.lastError.isNotEmpty()) {
+                    updateStatus("VPN 연결 실패", BraveVPNService.lastError, Color.RED)
                 }
-
-            updateStatus(
-                "클라이언트 연결됨",
-                "서버 $host | $modeText",
-                Color.parseColor("#2E7D32")
-            )
-
-            uiHandler.postDelayed({ refresh() }, 400)
+                refresh()
+            }, 500)
         } catch (t: Throwable) {
             isConnecting = false
-
             AppLog.e("ui", "startVpn 실패", t)
-
-            updateStatus(
-                "연결 오류",
-                t.message ?: "VPN 시작 실패",
-                Color.RED
-            )
-
+            updateStatus("연결 오류", t.message ?: "VPN 시작 실패", Color.RED)
             refresh()
         }
     }
@@ -999,13 +836,9 @@ class MainActivity : Activity() {
         val icon = when {
             title.contains("연결됨") || title.contains("실행 중") -> "●"
             title.contains("중") -> "◐"
-            title.contains("실패") ||
-                title.contains("오류") ||
-                title.contains("거부") ||
-                title.contains("초과") -> "✕"
+            title.contains("실패") || title.contains("오류") || title.contains("거부") || title.contains("초과") -> "✕"
             else -> "○"
         }
-
         statusTitle.text = "$icon $title"
         statusTitle.setTextColor(color)
         statusDesc.text = desc
@@ -1016,69 +849,44 @@ class MainActivity : Activity() {
             qrView.visibility = View.GONE
             return
         }
-
-        val key =
-            "${LocalHotspot.ssid}|${LocalHotspot.pass}|${LocalHotspot.sec}"
-
+        val key = "${LocalHotspot.ssid}|${LocalHotspot.pass}|${LocalHotspot.sec}"
         if (key != lastQr) {
             try {
-                qrView.setImageBitmap(
-                    QrHelper.wifi(
-                        LocalHotspot.ssid,
-                        LocalHotspot.pass,
-                        LocalHotspot.sec
-                    )
-                )
+                qrView.setImageBitmap(QrHelper.wifi(LocalHotspot.ssid, LocalHotspot.pass, LocalHotspot.sec))
                 lastQr = key
             } catch (_: Throwable) {}
         }
-
         qrView.visibility = View.VISIBLE
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onActivityResult(
-        requestCode: Int,
-        resultCode: Int,
-        data: Intent?
-    ) {
-        val result: IntentResult? =
-            IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result: IntentResult? = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
 
         if (result != null) {
             if (result.contents == null) {
-                updateStatus(
-                    "스캔 취소",
-                    "QR 스캔이 취소되었습니다.",
-                    Color.GRAY
-                )
+                updateStatus("스캔 취소", "QR 스캔이 취소되었습니다.", Color.GRAY)
             } else {
                 handleWifiQr(result.contents)
+            }
+        } else if (requestCode == 103) {
+            firewallStatusTv?.text = FirewallManager.summaryText(this)
+            if (resultCode == Activity.RESULT_OK) {
+                reapplyFirewallIfActive()
             }
         } else if (requestCode == 102) {
             if (resultCode == Activity.RESULT_OK && data?.data != null) {
                 try {
-                    val text =
-                        contentResolver.openInputStream(data.data!!)
-                            ?.bufferedReader()
-                            ?.use { it.readText() } ?: ""
-
+                    val text = contentResolver.openInputStream(data.data!!)
+                        ?.bufferedReader()
+                        ?.use { it.readText() } ?: ""
                     if (text.isNotBlank()) {
                         wgConfEt?.setText(text)
                         NetUtil.saveWgConf(this, text)
-
-                        Toast.makeText(
-                            this,
-                            "client.conf 로드 (" + text.length + "자)",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        Toast.makeText(this, "client.conf 로드 (" + text.length + "자)", Toast.LENGTH_SHORT).show()
                     }
                 } catch (t: Throwable) {
-                    Toast.makeText(
-                        this,
-                        "읽기 실패: " + t.message,
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Toast.makeText(this, "읽기 실패: " + t.message, Toast.LENGTH_LONG).show()
                 }
             }
         } else if (requestCode == 101) {
@@ -1086,28 +894,15 @@ class MainActivity : Activity() {
                 val f = java.io.File(filesDir, "wg.conf")
                 reallyStartWg(f.absolutePath)
             } else {
-                updateStatus(
-                    "권한 거부",
-                    "WireGuard VPN 권한 필요",
-                    Color.RED
-                )
-            }
-        } else if (requestCode == 999) {
-            if (resultCode == Activity.RESULT_OK) {
-                AppLog.i("ui", "VPN 권한 사전 승인 완료")
+                updateStatus("권한 거부", "WireGuard VPN 권한 필요", Color.RED)
             }
         } else if (requestCode == 100) {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)
-
             if (resultCode == Activity.RESULT_OK) {
                 startVpn(pendingHost)
             } else {
-                updateStatus(
-                    "권한 거부",
-                    "VPN 권한 승인이 필요합니다",
-                    Color.RED
-                )
+                updateStatus("권한 거부", "VPN 권한 승인이 필요합니다", Color.RED)
                 refresh()
             }
         } else {
@@ -1115,33 +910,40 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun reapplyFirewallIfActive() {
+        if (BraveVPNService.running) {
+            Toast.makeText(this, "방화벽 변경 → VPN 재연결 중...", Toast.LENGTH_SHORT).show()
+            val host = hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+            val mode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
+            stopClientSafely(silent = true)
+            uiHandler.postDelayed({
+                if (host.isNotEmpty()) {
+                    selectedMode = mode
+                    pendingNetwork = null
+                    requestVpnPermissionAndStart(host)
+                }
+            }, 800)
+        } else if (WireGuardService.running && FirewallManager.isApplyToWireGuard(this)) {
+            Toast.makeText(this, "방화벽 변경 → WireGuard 재적용 중...", Toast.LENGTH_SHORT).show()
+            stopWireGuard()
+            uiHandler.postDelayed({
+                val f = java.io.File(filesDir, "wg.conf")
+                if (f.exists()) reallyStartWg(f.absolutePath)
+            }, 900)
+        }
+    }
+
     private fun runTest(host: String) {
         if (host.isEmpty()) {
-            Toast.makeText(
-                this,
-                "IP를 입력하세요",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "IP를 입력하세요", Toast.LENGTH_SHORT).show()
             return
         }
-
-        Toast.makeText(
-            this,
-            "테스트 중...",
-            Toast.LENGTH_SHORT
-        ).show()
-
+        Toast.makeText(this, "테스트 중...", Toast.LENGTH_SHORT).show()
         Thread {
             try {
-                val tcpResult =
-                    Socks5Test.tcp(this, host, ServerService.PORT)
-
-                val udpResult =
-                    Socks5Test.udp(this, host, ServerService.PORT)
-
-                val msg =
-                    "대상: $host\nTCP: $tcpResult\nUDP: $udpResult"
-
+                val tcpResult = Socks5Test.tcp(this, host, ServerService.PORT)
+                val udpResult = Socks5Test.udp(this, host, ServerService.PORT)
+                val msg = "대상: $host\nTCP: $tcpResult\nUDP: $udpResult"
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         AlertDialog.Builder(this)
@@ -1189,20 +991,17 @@ class MainActivity : Activity() {
             if (activeMode == "tcp") {
                 btnClientUdp.text = "🎮 UDP로 전환\n(게임용)"
                 btnClientUdp.setBackgroundColor(Color.parseColor("#546E7A"))
-
                 btnClientTcp.text = "● TCP 연결됨\n(쇼핑/웹)"
                 btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
             } else {
                 btnClientUdp.text = "● UDP 연결됨\n(게임)"
                 btnClientUdp.setBackgroundColor(Color.parseColor("#2E7D32"))
-
                 btnClientTcp.text = "🛒 TCP로 전환\n(롯데·H몰·웹)"
                 btnClientTcp.setBackgroundColor(Color.parseColor("#546E7A"))
             }
         } else {
             btnClientUdp.text = "🎮 UDP 연결\n(게임용)"
             btnClientUdp.setBackgroundColor(Color.parseColor("#2E7D32"))
-
             btnClientTcp.text = "🛒 TCP 연결\n(롯데·H몰·웹용)"
             btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
         }
@@ -1214,12 +1013,7 @@ class MainActivity : Activity() {
     }
 
     private fun fallbackToSystemVpnSettings() {
-        Toast.makeText(
-            this,
-            "시스템 VPN 설정 화면으로 이동합니다.",
-            Toast.LENGTH_SHORT
-        ).show()
-
+        Toast.makeText(this, "시스템 VPN 설정 화면으로 이동합니다.", Toast.LENGTH_SHORT).show()
         try {
             startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
         } catch (_: Throwable) {
@@ -1227,12 +1021,9 @@ class MainActivity : Activity() {
         }
     }
 
-
-
-    // ★ 기능 토글 UI (DNS/AdBlock 2개 + 실시간 상태)
     private fun addFeatureToggleUI(root: LinearLayout, d: Float) {
         val sectionLabel = TextView(this).apply {
-            text = "⚙️ VPN 기능"
+            text = "⚙️ VPN 기능 및 방화벽"
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#4A148C"))
@@ -1240,10 +1031,44 @@ class MainActivity : Activity() {
         }
         root.addView(sectionLabel)
 
+        // ★ 앱별 방화벽 카드
+        val fwCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.WHITE)
+        }
+        val fwTitle = TextView(this).apply {
+            text = "🛡️ 앱별 방화벽 (차단 / 허용)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#212121"))
+        }
+        val fwStatus = TextView(this).apply {
+            text = FirewallManager.summaryText(this@MainActivity)
+            textSize = 12f
+            setTextColor(Color.parseColor("#1565C0"))
+            setPadding(0, (4 * d).toInt(), 0, (8 * d).toInt())
+        }
+        firewallStatusTv = fwStatus
+        val btnFirewall = Button(this).apply {
+            text = "앱별 방화벽 설정 열기"
+            textSize = 13f
+            setBackgroundColor(Color.parseColor("#283593"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(this@MainActivity, FirewallActivity::class.java), 103)
+            }
+        }
+        fwCard.addView(fwTitle)
+        fwCard.addView(fwStatus)
+        fwCard.addView(btnFirewall, LinearLayout.LayoutParams(-1, (44 * d).toInt()))
+        root.addView(fwCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, 0, 4, (8 * d).toInt()) })
+
         root.addView(buildToggleCard(d, "🛡️ DNS 보호",
             "hev mapdns를 통한 안전한 DNS (자동 적용)", FeatureFlags.DNS_ENABLED))
         root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
-            "광고/추적 도메인 차단 (자동 적용)", FeatureFlags.ADBLOCK_ENABLED))
+            "광고/추적 도메인 차단 (무중단 즉시 적용)", FeatureFlags.ADBLOCK_ENABLED))
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1273,6 +1098,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 adblockStatus.text = getAdGuardStatus()
                 dnsStatus.text = getDnsStatus()
+                firewallStatusTv?.text = FirewallManager.summaryText(this@MainActivity)
             }
         }
         statusCard.addView(refreshBtn, LinearLayout.LayoutParams(-1, (40 * d).toInt())
@@ -1281,9 +1107,9 @@ class MainActivity : Activity() {
             .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
         val hint = TextView(this).apply {
-            text = "✅ 토글 변경 시 자동 적용됩니다\n" +
-                   "  · 광고 차단: 서버 자동 재시작 (약 1초)\n" +
-                   "  · DNS 보호: VPN 자동 재연결 (약 1초)"
+            text = "✅ 변경 시 자동 적용됩니다\n" +
+                   "  · 광고 차단: 서버 끊김 없이 즉시 반영\n" +
+                   "  · DNS / 방화벽: 활성 VPN 자동 재적용 (약 1초)"
             textSize = 10f
             setTextColor(Color.parseColor("#2E7D32"))
             setPadding(4, (8 * d).toInt(), 4, 0)
@@ -1323,7 +1149,7 @@ class MainActivity : Activity() {
         val blocked = AdBlockFilterManager.size()
         val allowed = AdBlockFilterManager.whitelistSize()
         return if (blocked == 0) "🚫 광고 차단: 필터 로딩 대기 중..."
-               else "🚫 광고 차단: 필터 ${blocked}개 / 게임 허용 ${allowed}개"
+        else "🚫 광고 차단: 필터 ${blocked}개 / 게임 허용 ${allowed}개"
     }
 
     private fun getDnsStatus(): String {
@@ -1331,48 +1157,27 @@ class MainActivity : Activity() {
             "🛡️ DNS: 198.18.0.2 (활성)" else "🛡️ DNS: 비활성"
     }
 
-    // ★ 토글 변경 시 자동 적용
     private fun applyFeatureChange(key: String, enabled: Boolean) {
         when (key) {
             FeatureFlags.ADBLOCK_ENABLED -> {
-                // 광고 차단: 서버가 켜져 있으면 자동 재시작
-                if (ServerService.running) {
-                    Toast.makeText(this, "광고 차단 ${if (enabled) "ON" else "OFF"} → 서버 재시작 중...", Toast.LENGTH_SHORT).show()
-                    uiHandler.postDelayed({
-                        // 서버 중지
-                        try {
-                            startService(Intent(this@MainActivity, ServerService::class.java).setAction("stop"))
-                            stopService(Intent(this@MainActivity, ServerService::class.java))
-                        } catch (_: Throwable) {}
-                        // 1초 후 서버 재시작
-                        uiHandler.postDelayed({
-                            try {
-                                val srvIntent = Intent(this@MainActivity, ServerService::class.java)
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    startForegroundService(srvIntent)
-                                } else {
-                                    startService(srvIntent)
-                                }
-                                Toast.makeText(this@MainActivity, "서버 재시작됨 (광고 차단 적용)", Toast.LENGTH_SHORT).show()
-                            } catch (t: Throwable) {
-                                Toast.makeText(this@MainActivity, "서버 재시작 실패: ${t.message}", Toast.LENGTH_LONG).show()
-                            }
-                            refresh()
-                        }, 1000)
-                    }, 300)
-                } else {
-                    Toast.makeText(this, "광고 차단 ${if (enabled) "ON" else "OFF"} → 다음 서버 시작 시 적용", Toast.LENGTH_SHORT).show()
+                if (enabled && AdBlockFilterManager.size() == 0) {
+                    thread(isDaemon = true) { AdBlockFilterManager.load(applicationContext) }
                 }
+                Toast.makeText(
+                    this,
+                    "광고 차단 ${if (enabled) "ON" else "OFF"} (서버 끊김 없이 즉시 적용됨)",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             FeatureFlags.DNS_ENABLED -> {
-                // DNS: 클라 VPN이 켜져 있으면 자동 재연결
                 if (BraveVPNService.running) {
                     Toast.makeText(this, "DNS ${if (enabled) "ON" else "OFF"} → VPN 재연결 중...", Toast.LENGTH_SHORT).show()
                     val host = hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+                    val mode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
                     stopClientSafely(silent = true)
                     uiHandler.postDelayed({
                         if (host.isNotEmpty()) {
-                            selectedMode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
+                            selectedMode = mode
                             pendingNetwork = null
                             requestVpnPermissionAndStart(host)
                         }
