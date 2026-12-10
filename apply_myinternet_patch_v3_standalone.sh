@@ -1,0 +1,3888 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+ROOT="/data/data/com.termux/files/home/myinternet"
+if [ -d "$(pwd)/app/src/main" ]; then
+  ROOT="$(pwd)"
+fi
+echo "Applying MyInternet patches to: $ROOT"
+cd "$ROOT"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/FirewallManager.kt")"
+cat <<'EOF_MYINTERNET_FILE_0' > "app/src/main/java/com/myinternet/share/FirewallManager.kt"
+package com.myinternet.share
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.VpnService
+
+object FirewallManager {
+    private const val PREFS = "firewall_prefs"
+    private const val KEY_ENABLED = "enabled"
+    private const val KEY_MODE = "mode"
+    private const val KEY_BLOCKED = "blocked_apps"
+    private const val KEY_ALLOWED = "allowed_apps"
+    private const val KEY_APPLY_WG = "apply_wg"
+
+    @Volatile var version: Long = 0L
+        private set
+
+    enum class Mode {
+        BLACKLIST, // 기본 허용, 선택한 앱만 차단
+        WHITELIST  // 기본 차단, 선택한 앱만 허용
+    }
+
+    fun isEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false)
+
+    fun setEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ENABLED, enabled).apply()
+        version++
+    }
+
+    fun isApplyToWireGuard(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_APPLY_WG, true)
+
+    fun setApplyToWireGuard(ctx: Context, apply: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_APPLY_WG, apply).apply()
+    }
+
+    fun getMode(ctx: Context): Mode {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_MODE, Mode.BLACKLIST.name)
+        return if (raw == Mode.WHITELIST.name) Mode.WHITELIST else Mode.BLACKLIST
+    }
+
+    fun setMode(ctx: Context, mode: Mode) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_MODE, mode.name).apply()
+        version++
+    }
+
+    fun getBlockedApps(ctx: Context): Set<String> {
+        val set = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_BLOCKED, emptySet()) ?: emptySet()
+        return HashSet(set)
+    }
+
+    fun getAllowedApps(ctx: Context): Set<String> {
+        val set = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_ALLOWED, emptySet()) ?: emptySet()
+        return HashSet(set)
+    }
+
+    fun getSelectedApps(ctx: Context): Set<String> =
+        if (getMode(ctx) == Mode.BLACKLIST) getBlockedApps(ctx) else getAllowedApps(ctx)
+
+    fun setAppSelected(ctx: Context, packageName: String, selected: Boolean) {
+        if (packageName == ctx.packageName) return
+        val mode = getMode(ctx)
+        val key = if (mode == Mode.BLACKLIST) KEY_BLOCKED else KEY_ALLOWED
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val updated = HashSet(prefs.getStringSet(key, emptySet()) ?: emptySet())
+        if (selected) updated.add(packageName) else updated.remove(packageName)
+        prefs.edit().putStringSet(key, updated).apply()
+        version++
+    }
+
+    fun setAppsSelected(ctx: Context, packages: Collection<String>, selected: Boolean) {
+        val mode = getMode(ctx)
+        val key = if (mode == Mode.BLACKLIST) KEY_BLOCKED else KEY_ALLOWED
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val updated = HashSet(prefs.getStringSet(key, emptySet()) ?: emptySet())
+        for (pkg in packages) {
+            if (pkg == ctx.packageName) continue
+            if (selected) updated.add(pkg) else updated.remove(pkg)
+        }
+        prefs.edit().putStringSet(key, updated).apply()
+        version++
+    }
+
+    fun clearCurrentModeApps(ctx: Context) {
+        val key = if (getMode(ctx) == Mode.BLACKLIST) KEY_BLOCKED else KEY_ALLOWED
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putStringSet(key, emptySet()).apply()
+        version++
+    }
+
+    fun isAppBlocked(ctx: Context, packageName: String): Boolean {
+        if (!isEnabled(ctx)) return false
+        if (packageName == ctx.packageName) return false
+        return when (getMode(ctx)) {
+            Mode.BLACKLIST -> getBlockedApps(ctx).contains(packageName)
+            Mode.WHITELIST -> !getAllowedApps(ctx).contains(packageName)
+        }
+    }
+
+    fun isUidBlocked(ctx: Context, uid: Int): Boolean {
+        if (!isEnabled(ctx)) return false
+        if (uid <= 0 || uid == android.os.Process.myUid()) return false
+        val pkgs = try {
+            ctx.packageManager.getPackagesForUid(uid)
+        } catch (_: Throwable) {
+            null
+        }
+        if (pkgs.isNullOrEmpty()) return false
+        return when (getMode(ctx)) {
+            Mode.BLACKLIST -> {
+                val blocked = getBlockedApps(ctx)
+                pkgs.any { blocked.contains(it) }
+            }
+            Mode.WHITELIST -> {
+                val allowed = getAllowedApps(ctx)
+                pkgs.none { allowed.contains(it) }
+            }
+        }
+    }
+
+    fun summaryText(ctx: Context): String {
+        if (!isEnabled(ctx)) return "방화벽 꺼짐 · 모든 앱 허용"
+        return when (getMode(ctx)) {
+            Mode.BLACKLIST -> "차단 모드 · ${getBlockedApps(ctx).size}개 앱 차단"
+            Mode.WHITELIST -> "허용 모드 · ${getAllowedApps(ctx).size}개 앱만 허용"
+        }
+    }
+
+    private fun isPackageInstalled(ctx: Context, pkg: String): Boolean {
+        return try {
+            ctx.packageManager.getApplicationInfo(pkg, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Android VpnService.Builder에 방화벽 정책 적용.
+     * 주의: addAllowedApplication과 addDisallowedApplication은 같은 Builder에 혼용할 수 없습니다.
+     */
+    fun applyToVpnBuilder(ctx: Context, builder: VpnService.Builder) {
+        if (!isEnabled(ctx)) {
+            builder.addDisallowedApplication(ctx.packageName)
+            AppLog.i("fw", "방화벽 비활성: 전체 앱 VPN 허용(본 앱 제외)")
+            return
+        }
+
+        when (getMode(ctx)) {
+            Mode.BLACKLIST -> {
+                builder.addDisallowedApplication(ctx.packageName)
+                var count = 0
+                for (pkg in getBlockedApps(ctx)) {
+                    if (pkg == ctx.packageName) continue
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                        count++
+                    } catch (_: PackageManager.NameNotFoundException) {
+                    } catch (t: Throwable) {
+                        AppLog.e("fw", "차단 앱 추가 실패: $pkg", t)
+                    }
+                }
+                AppLog.i("fw", "방화벽[차단 모드] 적용: $count 개 앱 차단")
+            }
+
+            Mode.WHITELIST -> {
+                val allowed = getAllowedApps(ctx).filter { it != ctx.packageName }
+                var count = 0
+                for (pkg in allowed) {
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        count++
+                    } catch (_: PackageManager.NameNotFoundException) {
+                    } catch (t: Throwable) {
+                        AppLog.e("fw", "허용 앱 추가 실패: $pkg", t)
+                    }
+                }
+                if (count == 0) {
+                    try {
+                        builder.addDisallowedApplication(ctx.packageName)
+                        val installed = ctx.packageManager.getInstalledApplications(0)
+                        for (app in installed) {
+                            if (app.packageName == ctx.packageName) continue
+                            try {
+                                builder.addDisallowedApplication(app.packageName)
+                            } catch (_: Throwable) {}
+                        }
+                    } catch (_: Throwable) {}
+                    AppLog.i("fw", "방화벽[허용 모드] 적용: 허용 앱 0개 → 전체 차단")
+                } else {
+                    AppLog.i("fw", "방화벽[허용 모드] 적용: $count 개 앱만 허용")
+                }
+            }
+        }
+    }
+
+    /**
+     * WireGuard [Interface] 설정에 ExcludedApplications / IncludedApplications 주입.
+     * 주의: ServerService가 동일 프로세스(ctx.packageName)에서 동작하므로 본 앱은 항상 WireGuard를 사용하도록 유지합니다.
+     */
+    fun applyToWireGuardConfig(ctx: Context, rawConf: String): String {
+        if (!isEnabled(ctx) || !isApplyToWireGuard(ctx)) return rawConf
+
+        val lines = rawConf.lines()
+        val out = StringBuilder()
+        var inInterface = false
+        var injected = false
+
+        val ruleLine: String? = when (getMode(ctx)) {
+            Mode.BLACKLIST -> {
+                val blocked = getBlockedApps(ctx)
+                    .filter { it != ctx.packageName && isPackageInstalled(ctx, it) }
+                if (blocked.isEmpty()) null
+                else "ExcludedApplications = ${blocked.joinToString(", ")}"
+            }
+            Mode.WHITELIST -> {
+                val allowed = (getAllowedApps(ctx).filter { isPackageInstalled(ctx, it) } + ctx.packageName)
+                    .distinct()
+                "IncludedApplications = ${allowed.joinToString(", ")}"
+            }
+        }
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                if (inInterface && !injected && ruleLine != null) {
+                    out.append(ruleLine).append('\n')
+                    injected = true
+                }
+                inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+                out.append(line).append('\n')
+                continue
+            }
+            if (inInterface) {
+                val lower = trimmed.lowercase()
+                if (lower.startsWith("excludedapplications") || lower.startsWith("includedapplications")) {
+                    continue
+                }
+            }
+            out.append(line).append('\n')
+        }
+        if (inInterface && !injected && ruleLine != null) {
+            out.append(ruleLine).append('\n')
+        }
+        return out.toString()
+    }
+}
+EOF_MYINTERNET_FILE_0
+echo "Updated: app/src/main/java/com/myinternet/share/FirewallManager.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/TunFirewallBridge.kt")"
+cat <<'EOF_MYINTERNET_FILE_1' > "app/src/main/java/com/myinternet/share/TunFirewallBridge.kt"
+package com.myinternet.share
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.system.Os
+import android.system.OsConstants
+import java.io.File
+import java.io.FileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
+
+class TunFirewallBridge(
+    private val ctx: Context,
+    private val tunFd: ParcelFileDescriptor
+) {
+    private data class FlowKey(val proto: Int, val srcPort: Int, val dstIp: Int, val dstPort: Int)
+
+    private val pfdBridge: ParcelFileDescriptor
+    private val pfdHev: ParcelFileDescriptor
+    private val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    @Volatile private var running = true
+    @Volatile private var cachedFwVersion = FirewallManager.version
+    private val uidCache = ConcurrentHashMap<Int, Boolean>()
+    private val flowCache = ConcurrentHashMap<FlowKey, Boolean>()
+
+    private var upThread: Thread? = null
+    private var downThread: Thread? = null
+
+    val hevFd: Int
+        get() = pfdHev.fd
+
+    init {
+        val fd0 = FileDescriptor()
+        val fd1 = FileDescriptor()
+        Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_DGRAM, 0, fd0, fd1)
+        pfdBridge = ParcelFileDescriptor.dup(fd0)
+        pfdHev = ParcelFileDescriptor.dup(fd1)
+        try { Os.close(fd0) } catch (_: Throwable) {}
+        try { Os.close(fd1) } catch (_: Throwable) {}
+    }
+
+    fun start() {
+        val tunIn = FileInputStream(tunFd.fileDescriptor)
+        val tunOut = FileOutputStream(tunFd.fileDescriptor)
+        val bridgeFd = pfdBridge.fileDescriptor
+
+        upThread = thread(isDaemon = true, name = "fw-tun-up") {
+            val buf = ByteArray(32768)
+            try {
+                while (running) {
+                    val n = tunIn.read(buf)
+                    if (n <= 0) {
+                        if (n < 0) break
+                        continue
+                    }
+                    if (!shouldDropPacket(buf, n)) {
+                        Os.write(bridgeFd, buf, 0, n)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        downThread = thread(isDaemon = true, name = "fw-tun-down") {
+            val buf = ByteArray(32768)
+            try {
+                while (running) {
+                    val n = Os.read(bridgeFd, buf, 0, buf.size)
+                    if (n <= 0) {
+                        if (n < 0) break
+                        continue
+                    }
+                    tunOut.write(buf, 0, n)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+        try { pfdBridge.close() } catch (_: Throwable) {}
+        try { pfdHev.close() } catch (_: Throwable) {}
+        try { upThread?.interrupt() } catch (_: Throwable) {}
+        try { downThread?.interrupt() } catch (_: Throwable) {}
+        upThread = null
+        downThread = null
+    }
+
+    private fun shouldDropPacket(buf: ByteArray, len: Int): Boolean {
+        if (!FirewallManager.isEnabled(ctx)) return false
+        val ver = (buf[0].toInt() ushr 4) and 0xF
+        if (ver != 4 || len < 20) return false
+        val ihl = (buf[0].toInt() and 0xF) * 4
+        if (ihl < 20 || len < ihl + 4) return false
+
+        val proto = buf[9].toInt() and 0xFF
+        if (proto != OsConstants.IPPROTO_TCP && proto != OsConstants.IPPROTO_UDP) return false
+
+        val curVer = FirewallManager.version
+        if (curVer != cachedFwVersion) {
+            uidCache.clear()
+            flowCache.clear()
+            cachedFwVersion = curVer
+        }
+
+        val srcPort = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
+        val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
+        val dstIpInt = ((buf[16].toInt() and 0xFF) shl 24) or
+            ((buf[17].toInt() and 0xFF) shl 16) or
+            ((buf[18].toInt() and 0xFF) shl 8) or
+            (buf[19].toInt() and 0xFF)
+
+        val key = FlowKey(proto, srcPort, dstIpInt, dstPort)
+        flowCache[key]?.let { return it }
+
+        val srcBytes = buf.copyOfRange(12, 16)
+        val dstBytes = buf.copyOfRange(16, 20)
+        val uid = resolveUid(proto, srcBytes, srcPort, dstBytes, dstPort)
+        if (uid <= 0) return false
+
+        val blocked = uidCache.getOrPut(uid) { FirewallManager.isUidBlocked(ctx, uid) }
+        if (flowCache.size > 2048) flowCache.clear()
+        flowCache[key] = blocked
+        return blocked
+    }
+
+    private fun resolveUid(
+        proto: Int,
+        srcBytes: ByteArray,
+        srcPort: Int,
+        dstBytes: ByteArray,
+        dstPort: Int
+    ): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val local = InetSocketAddress(InetAddress.getByAddress(srcBytes), srcPort)
+                val remote = InetSocketAddress(InetAddress.getByAddress(dstBytes), dstPort)
+                val uid = cm.getConnectionOwnerUid(proto, local, remote)
+                if (uid > 0) return uid
+            } catch (_: Throwable) {}
+        }
+        return findUidFromProc(proto, srcPort)
+    }
+
+    private fun findUidFromProc(proto: Int, localPort: Int): Int {
+        val paths = if (proto == OsConstants.IPPROTO_TCP) {
+            arrayOf("/proc/net/tcp", "/proc/net/tcp6")
+        } else {
+            arrayOf("/proc/net/udp", "/proc/net/udp6")
+        }
+        val targetHex = String.format(Locale.US, "%04X", localPort)
+        for (path in paths) {
+            try {
+                File(path).bufferedReader().useLines { lines ->
+                    var first = true
+                    for (line in lines) {
+                        if (first) {
+                            first = false
+                            continue
+                        }
+                        val cols = line.trim().split(Regex("\\s+"))
+                        if (cols.size < 8) continue
+                        val portHex = cols[1].substringAfter(':', "")
+                        if (portHex.equals(targetHex, ignoreCase = true)) {
+                            return cols[7].toIntOrNull() ?: Process.INVALID_UID
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return Process.INVALID_UID
+    }
+}
+EOF_MYINTERNET_FILE_1
+echo "Updated: app/src/main/java/com/myinternet/share/TunFirewallBridge.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/FirewallActivity.kt")"
+cat <<'EOF_MYINTERNET_FILE_2' > "app/src/main/java/com/myinternet/share/FirewallActivity.kt"
+package com.myinternet.share
+
+import android.app.Activity
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.*
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
+
+class FirewallActivity : Activity() {
+
+    private data class AppEntry(
+        val packageName: String,
+        val label: String,
+        val isSystem: Boolean
+    )
+
+    private enum class FilterTab { ALL, USER, SYSTEM, SELECTED }
+
+    private class Holder(
+        val icon: ImageView,
+        val title: TextView,
+        val sub: TextView,
+        val stateLabel: TextView,
+        val sw: Switch
+    )
+
+    private lateinit var swEnable: Switch
+    private lateinit var swWg: Switch
+    private lateinit var btnModeBlacklist: Button
+    private lateinit var btnModeWhitelist: Button
+    private lateinit var tvSummary: TextView
+    private lateinit var etSearch: EditText
+    private lateinit var listView: ListView
+    private lateinit var tvEmpty: TextView
+    private lateinit var tabButtons: Map<FilterTab, Button>
+
+    private var allApps: List<AppEntry> = emptyList()
+    private var filteredApps: List<AppEntry> = emptyList()
+    private var currentTab = FilterTab.USER
+    private var searchQuery = ""
+    private var hasChanges = false
+
+    private val iconCache = ConcurrentHashMap<String, Drawable>()
+    private lateinit var adapter: AppListAdapter
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUI()
+        loadInstalledApps()
+    }
+
+    private fun buildUI() {
+        val d = resources.displayMetrics.density
+        val pad = (14 * d).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F5F7FA"))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setPadding(pad, (12 * d).toInt(), pad, (12 * d).toInt())
+        }
+        val btnBack = Button(this).apply {
+            text = "← 뒤로"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { finishWithResult() }
+        }
+        val titleTv = TextView(this).apply {
+            text = "🛡️ 앱별 방화벽 설정"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        val btnClear = Button(this).apply {
+            text = "초기화"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener {
+                FirewallManager.clearCurrentModeApps(this@FirewallActivity)
+                hasChanges = true
+                updateControlsState()
+                applyFilter()
+                Toast.makeText(this@FirewallActivity, "현재 모드 목록을 초기화했습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        header.addView(btnBack, LinearLayout.LayoutParams(-2, -2))
+        header.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(btnClear, LinearLayout.LayoutParams(-2, -2))
+        root.addView(header)
+
+        val controlCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(pad, (10 * d).toInt(), pad, (10 * d).toInt())
+            elevation = 4f
+        }
+
+        swEnable = Switch(this).apply {
+            text = "방화벽 활성화"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            isChecked = FirewallManager.isEnabled(this@FirewallActivity)
+            setOnCheckedChangeListener { _, checked ->
+                FirewallManager.setEnabled(this@FirewallActivity, checked)
+                hasChanges = true
+                updateControlsState()
+                adapter.notifyDataSetChanged()
+            }
+        }
+
+        swWg = Switch(this).apply {
+            text = "WireGuard에도 방화벽 적용"
+            textSize = 13f
+            isChecked = FirewallManager.isApplyToWireGuard(this@FirewallActivity)
+            setPadding(0, (6 * d).toInt(), 0, (6 * d).toInt())
+            setOnCheckedChangeListener { _, checked ->
+                FirewallManager.setApplyToWireGuard(this@FirewallActivity, checked)
+                hasChanges = true
+            }
+        }
+
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (6 * d).toInt(), 0, (4 * d).toInt())
+        }
+        btnModeBlacklist = Button(this).apply {
+            text = "차단 모드\n(선택 앱 차단)"
+            textSize = 12f
+            setOnClickListener {
+                FirewallManager.setMode(this@FirewallActivity, FirewallManager.Mode.BLACKLIST)
+                hasChanges = true
+                updateControlsState()
+                applyFilter()
+            }
+        }
+        btnModeWhitelist = Button(this).apply {
+            text = "허용 모드\n(선택 앱만 허용)"
+            textSize = 12f
+            setOnClickListener {
+                FirewallManager.setMode(this@FirewallActivity, FirewallManager.Mode.WHITELIST)
+                hasChanges = true
+                updateControlsState()
+                applyFilter()
+            }
+        }
+        modeRow.addView(btnModeBlacklist, LinearLayout.LayoutParams(0, (48 * d).toInt(), 1f).apply {
+            setMargins(0, 0, (4 * d).toInt(), 0)
+        })
+        modeRow.addView(btnModeWhitelist, LinearLayout.LayoutParams(0, (48 * d).toInt(), 1f).apply {
+            setMargins((4 * d).toInt(), 0, 0, 0)
+        })
+
+        tvSummary = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#1565C0"))
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+
+        controlCard.addView(swEnable)
+        controlCard.addView(swWg)
+        controlCard.addView(modeRow)
+        controlCard.addView(tvSummary)
+        root.addView(controlCard, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(pad, (10 * d).toInt(), pad, (8 * d).toInt())
+        })
+
+        etSearch = EditText(this).apply {
+            hint = "앱 이름 또는 패키지명 검색..."
+            textSize = 14f
+            setSingleLine(true)
+            setBackgroundColor(Color.WHITE)
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    searchQuery = s?.toString()?.trim()?.lowercase() ?: ""
+                    applyFilter()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        root.addView(etSearch, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(pad, 0, pad, (6 * d).toInt())
+        })
+
+        val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val map = LinkedHashMap<FilterTab, Button>()
+        fun addTab(tab: FilterTab, label: String) {
+            val b = Button(this).apply {
+                text = label
+                textSize = 11f
+                setPadding(2, 4, 2, 4)
+                setOnClickListener {
+                    currentTab = tab
+                    updateTabButtons()
+                    applyFilter()
+                }
+            }
+            map[tab] = b
+            tabRow.addView(b, LinearLayout.LayoutParams(0, (38 * d).toInt(), 1f).apply {
+                setMargins(2, 0, 2, 0)
+            })
+        }
+        addTab(FilterTab.USER, "사용자 앱")
+        addTab(FilterTab.SYSTEM, "시스템 앱")
+        addTab(FilterTab.ALL, "전체")
+        addTab(FilterTab.SELECTED, "선택됨")
+        tabButtons = map
+        root.addView(tabRow, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(pad, 0, pad, (6 * d).toInt())
+        })
+
+        val bulkRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnSelectAll = Button(this).apply {
+            text = "현재 목록 모두 선택"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#E3F2FD"))
+            setTextColor(Color.parseColor("#1565C0"))
+            setOnClickListener {
+                FirewallManager.setAppsSelected(this@FirewallActivity, filteredApps.map { it.packageName }, true)
+                hasChanges = true
+                updateControlsState()
+                adapter.notifyDataSetChanged()
+            }
+        }
+        val btnUnselectAll = Button(this).apply {
+            text = "현재 목록 선택 해제"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#ECEFF1"))
+            setTextColor(Color.parseColor("#37474F"))
+            setOnClickListener {
+                FirewallManager.setAppsSelected(this@FirewallActivity, filteredApps.map { it.packageName }, false)
+                hasChanges = true
+                updateControlsState()
+                adapter.notifyDataSetChanged()
+            }
+        }
+        bulkRow.addView(btnSelectAll, LinearLayout.LayoutParams(0, (38 * d).toInt(), 1f).apply {
+            setMargins(0, 0, (4 * d).toInt(), 0)
+        })
+        bulkRow.addView(btnUnselectAll, LinearLayout.LayoutParams(0, (38 * d).toInt(), 1f).apply {
+            setMargins((4 * d).toInt(), 0, 0, 0)
+        })
+        root.addView(bulkRow, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(pad, 0, pad, (6 * d).toInt())
+        })
+
+        tvEmpty = TextView(this).apply {
+            text = "앱 목록을 불러오는 중..."
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#666666"))
+            setPadding(pad, (32 * d).toInt(), pad, pad)
+        }
+        root.addView(tvEmpty)
+
+        adapter = AppListAdapter()
+        listView = ListView(this).apply {
+            this.adapter = this@FirewallActivity.adapter
+            dividerHeight = 1
+        }
+        root.addView(listView, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        setContentView(root)
+        updateControlsState()
+        updateTabButtons()
+    }
+
+    private fun updateControlsState() {
+        val enabled = FirewallManager.isEnabled(this)
+        val mode = FirewallManager.getMode(this)
+        swWg.isEnabled = enabled
+        if (mode == FirewallManager.Mode.BLACKLIST) {
+            btnModeBlacklist.setBackgroundColor(Color.parseColor("#C62828"))
+            btnModeBlacklist.setTextColor(Color.WHITE)
+            btnModeWhitelist.setBackgroundColor(Color.parseColor("#E0E0E0"))
+            btnModeWhitelist.setTextColor(Color.parseColor("#424242"))
+        } else {
+            btnModeWhitelist.setBackgroundColor(Color.parseColor("#2E7D32"))
+            btnModeWhitelist.setTextColor(Color.WHITE)
+            btnModeBlacklist.setBackgroundColor(Color.parseColor("#E0E0E0"))
+            btnModeBlacklist.setTextColor(Color.parseColor("#424242"))
+        }
+        tvSummary.text = FirewallManager.summaryText(this)
+    }
+
+    private fun updateTabButtons() {
+        for ((tab, btn) in tabButtons) {
+            if (tab == currentTab) {
+                btn.setBackgroundColor(Color.parseColor("#1565C0"))
+                btn.setTextColor(Color.WHITE)
+            } else {
+                btn.setBackgroundColor(Color.WHITE)
+                btn.setTextColor(Color.parseColor("#333333"))
+            }
+        }
+    }
+
+    private fun loadInstalledApps() {
+        thread(isDaemon = true) {
+            val pm = packageManager
+            val apps = try {
+                pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val list = apps
+                .filter { it.packageName != packageName }
+                .map { info ->
+                    val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                        (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                    val label = try {
+                        pm.getApplicationLabel(info).toString()
+                    } catch (_: Throwable) {
+                        info.packageName
+                    }
+                    AppEntry(info.packageName, label, isSys)
+                }
+                .sortedWith(compareBy<AppEntry> { it.isSystem }.thenBy { it.label.lowercase() })
+
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    allApps = list
+                    applyFilter()
+                }
+            }
+        }
+    }
+
+    private fun applyFilter() {
+        val selectedSet = FirewallManager.getSelectedApps(this)
+        filteredApps = allApps.filter { app ->
+            val tabOk = when (currentTab) {
+                FilterTab.ALL -> true
+                FilterTab.USER -> !app.isSystem
+                FilterTab.SYSTEM -> app.isSystem
+                FilterTab.SELECTED -> selectedSet.contains(app.packageName)
+            }
+            if (!tabOk) return@filter false
+            if (searchQuery.isEmpty()) return@filter true
+            app.label.lowercase().contains(searchQuery) ||
+                app.packageName.lowercase().contains(searchQuery)
+        }
+        tvEmpty.visibility = if (filteredApps.isEmpty()) View.VISIBLE else View.GONE
+        tvEmpty.text = if (allApps.isEmpty()) "앱 목록을 불러오는 중..." else "조건에 맞는 앱이 없습니다."
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun finishWithResult() {
+        setResult(if (hasChanges) RESULT_OK else RESULT_CANCELED)
+        finish()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        finishWithResult()
+    }
+
+    private inner class AppListAdapter : BaseAdapter() {
+        override fun getCount(): Int = filteredApps.size
+        override fun getItem(position: Int): AppEntry = filteredApps[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val d = resources.displayMetrics.density
+            val view: View
+            val holder: Holder
+
+            if (convertView == null) {
+                val row = LinearLayout(this@FirewallActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(Color.WHITE)
+                    setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
+                }
+                val icon = ImageView(this@FirewallActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                val textCol = LinearLayout(this@FirewallActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((12 * d).toInt(), 0, (8 * d).toInt(), 0)
+                }
+                val title = TextView(this@FirewallActivity).apply {
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#212121"))
+                }
+                val sub = TextView(this@FirewallActivity).apply {
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#757575"))
+                }
+                textCol.addView(title)
+                textCol.addView(sub)
+
+                val stateLabel = TextView(this@FirewallActivity).apply {
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(0, 0, (6 * d).toInt(), 0)
+                }
+                val sw = Switch(this@FirewallActivity).apply {
+                    isClickable = false
+                    isFocusable = false
+                }
+
+                row.addView(icon, LinearLayout.LayoutParams((38 * d).toInt(), (38 * d).toInt()))
+                row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(stateLabel, LinearLayout.LayoutParams(-2, -2))
+                row.addView(sw, LinearLayout.LayoutParams(-2, -2))
+
+                holder = Holder(icon, title, sub, stateLabel, sw)
+                row.tag = holder
+                view = row
+            } else {
+                view = convertView
+                holder = view.tag as Holder
+            }
+
+            val item = getItem(position)
+            val fwEnabled = FirewallManager.isEnabled(this@FirewallActivity)
+            val mode = FirewallManager.getMode(this@FirewallActivity)
+            val selected = FirewallManager.getSelectedApps(this@FirewallActivity).contains(item.packageName)
+
+            holder.title.text = item.label
+            holder.sub.text = "${item.packageName} · ${if (item.isSystem) "시스템" else "사용자"}"
+            holder.sw.isChecked = selected
+            holder.sw.isEnabled = fwEnabled
+
+            if (!fwEnabled) {
+                holder.stateLabel.text = "허용"
+                holder.stateLabel.setTextColor(Color.parseColor("#9E9E9E"))
+            } else if (mode == FirewallManager.Mode.BLACKLIST) {
+                if (selected) {
+                    holder.stateLabel.text = "차단됨"
+                    holder.stateLabel.setTextColor(Color.parseColor("#C62828"))
+                } else {
+                    holder.stateLabel.text = "허용"
+                    holder.stateLabel.setTextColor(Color.parseColor("#2E7D32"))
+                }
+            } else {
+                if (selected) {
+                    holder.stateLabel.text = "허용됨"
+                    holder.stateLabel.setTextColor(Color.parseColor("#2E7D32"))
+                } else {
+                    holder.stateLabel.text = "차단"
+                    holder.stateLabel.setTextColor(Color.parseColor("#C62828"))
+                }
+            }
+
+            val cached = iconCache[item.packageName]
+            if (cached != null) {
+                holder.icon.setImageDrawable(cached)
+            } else {
+                holder.icon.setImageResource(android.R.drawable.sym_def_app_icon)
+                holder.icon.tag = item.packageName
+                thread(isDaemon = true) {
+                    val dr = try {
+                        packageManager.getApplicationIcon(item.packageName)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (dr != null) {
+                        iconCache[item.packageName] = dr
+                        runOnUiThread {
+                            if (holder.icon.tag == item.packageName && !isFinishing && !isDestroyed) {
+                                holder.icon.setImageDrawable(dr)
+                            }
+                        }
+                    }
+                }
+            }
+
+            view.setOnClickListener {
+                if (!FirewallManager.isEnabled(this@FirewallActivity)) {
+                    Toast.makeText(this@FirewallActivity, "먼저 상단에서 방화벽을 활성화하세요.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val nowSelected = !FirewallManager.getSelectedApps(this@FirewallActivity).contains(item.packageName)
+                FirewallManager.setAppSelected(this@FirewallActivity, item.packageName, nowSelected)
+                hasChanges = true
+                updateControlsState()
+                notifyDataSetChanged()
+            }
+
+            return view
+        }
+    }
+}
+EOF_MYINTERNET_FILE_2
+echo "Updated: app/src/main/java/com/myinternet/share/FirewallActivity.kt"
+
+mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+cat <<'EOF_MYINTERNET_FILE_3' > "app/src/main/AndroidManifest.xml"
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <application
+        android:name=".App"
+        android:label="MyInternet"
+        android:icon="@drawable/app_icon"
+        android:roundIcon="@drawable/app_icon"
+        android:theme="@style/Theme.MyInternet"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".LogActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".FirewallActivity"
+            android:exported="false" />
+
+        <service
+            android:name=".ServerService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name=".WireGuardService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name="com.wireguard.android.backend.GoBackend$VpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="false" />
+
+        <service
+            android:name=".BraveVPNService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>
+EOF_MYINTERNET_FILE_3
+echo "Updated: app/src/main/AndroidManifest.xml"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/BraveVPNService.kt")"
+cat <<'EOF_MYINTERNET_FILE_4' > "app/src/main/java/com/myinternet/share/BraveVPNService.kt"
+package com.myinternet.share
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import hev.htproxy.TProxyService
+import java.io.File
+import java.net.Inet4Address
+import kotlin.concurrent.thread
+
+class BraveVPNService : VpnService() {
+    private var pfd: ParcelFileDescriptor? = null
+    private var localSocks: Socks5Server? = null
+    private var tunBridge: TunFirewallBridge? = null
+    private var started = false
+    private var statsThread: Thread? = null
+    private val PREFS_NAME = "vpn_prefs"
+    private val KEY_HOST = "last_host"
+    private val KEY_MODE = "last_mode"
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "stop") {
+            stopTunnel()
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+            else @Suppress("DEPRECATION") stopForeground(true)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (intent?.action == "update_notif") {
+            if (running) {
+                promoteForeground(currentActiveMode.ifEmpty { "udp" })
+            }
+            return START_STICKY
+        }
+
+        lastError = ""
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val mode = intent?.getStringExtra("mode") ?: prefs.getString(KEY_MODE, "udp") ?: "udp"
+        promoteForeground(mode)
+
+        var host = intent?.getStringExtra("host")
+        if (mode == "local") {
+            host = "127.0.0.1"
+            prefs.edit().putString(KEY_MODE, "local").apply()
+        } else {
+            if (host.isNullOrBlank()) host = prefs.getString(KEY_HOST, null)
+            if (host.isNullOrBlank()) {
+                host = detectGatewayHost()
+                if (host.isNullOrBlank()) {
+                    lastError = "서버 호스트 IP를 찾을 수 없습니다."
+                    stopTunnel()
+                    if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+            prefs.edit().putString(KEY_HOST, host).putString(KEY_MODE, mode).apply()
+        }
+
+        if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) {
+            thread(isDaemon = true) { AdBlockFilterManager.load(this) }
+        }
+
+        startTunnel(host, mode)
+        return START_STICKY
+    }
+
+    private fun promoteForeground(mode: String = currentActiveMode) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("vpn", "VPN 상태", NotificationManager.IMPORTANCE_LOW)
+        )
+        val flags = StringBuilder()
+        if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS(DoH) ")
+        if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
+        if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
+
+        val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
+        val n = Notification.Builder(this, "vpn")
+            .setContentTitle(title)
+            .setContentText("활성: ${flags.toString().trim().ifEmpty { "기본" }}")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(2, n)
+        }
+    }
+
+    private fun detectGatewayHost(): String? {
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                val lp = cm.getLinkProperties(n) ?: continue
+                for (r in lp.routes) {
+                    val g = r.gateway
+                    if (r.isDefaultRoute && g is Inet4Address && !g.isAnyLocalAddress) return g.hostAddress
+                }
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    private fun startTunnel(host: String, mode: String) {
+        stopTunnel()
+        try {
+            System.setProperty("java.io.tmpdir", filesDir.absolutePath)
+            Class.forName("hev.htproxy.TProxyService")
+
+            val builder = Builder()
+                .setSession(if (mode == "local") "MyInternet-Guard" else "MyInternet")
+                .setMtu(1280)
+                .addAddress("198.18.0.1", 32)
+                .addDnsServer("198.18.0.2")
+
+            if (mode == "local") {
+                // 단독 보호 모드에서는 본 앱만 제외하여 내장 SOCKS5/서버가 실제 망으로 나가도록 유지
+                builder.addDisallowedApplication(packageName)
+            } else {
+                // 핫스팟 클라이언트 모드에서는 VpnService.Builder로 앱별 차단/허용 적용
+                FirewallManager.applyToVpnBuilder(this, builder)
+            }
+
+            // 사설 IP(10/172.16-31/192.168) 제외한 공인 IP만 VPN 라우팅
+            for (i in 1..223) {
+                if (i == 10 || i == 127) continue
+                if (i == 172) {
+                    for (j in 0..255) {
+                        if (j in 16..31) continue
+                        builder.addRoute("172.$j.0.0", 16)
+                    }
+                } else if (i == 192) {
+                    for (j in 0..255) {
+                        if (j == 168) continue
+                        builder.addRoute("192.$j.0.0", 16)
+                    }
+                } else {
+                    builder.addRoute("$i.0.0.0", 8)
+                }
+            }
+
+            val fd = builder.establish() ?: run {
+                lastError = "VPN 인터페이스 생성 실패 (권한 확인 필요)"
+                AppLog.e("vpn", "establish 실패")
+                stopSelf()
+                return
+            }
+            pfd = fd
+
+            var targetHost = host
+            var targetPort = ServerService.PORT
+            if (mode == "local") {
+                val ls = Socks5Server(0, "127.0.0.1")
+                ls.start()
+                localSocks = ls
+                localSocksInstance = ls
+                targetHost = "127.0.0.1"
+                targetPort = ls.boundPort
+            }
+
+            val hevTunFd = if (mode == "local" && FirewallManager.isEnabled(this)) {
+                val bridge = TunFirewallBridge(applicationContext, fd)
+                bridge.start()
+                tunBridge = bridge
+                bridge.hevFd
+            } else {
+                fd.fd
+            }
+
+            val logFile = File(filesDir, "hev.log")
+            val cfg = File(filesDir, "hev.yml")
+            val udpMode = if (mode == "tcp") "tcp" else "udp"
+
+            // mapdns는 항상 유지해야 광고 차단(ATYP=3 도메인 전달)과 DNS 토글이 즉시 전환됨
+            val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 10000"
+
+            cfg.writeText(
+                """
+                tunnel:
+                  mtu: 1280
+                  ipv4: 198.18.0.1
+                socks5:
+                  address: $targetHost
+                  port: $targetPort
+                  udp: '$udpMode'
+                  pipeline: true
+                mapdns:
+                $dnsLine
+                misc:
+                  log-file: ${logFile.absolutePath}
+                  log-level: warn
+                  read-write-timeout: 300000
+                """.trimIndent() + "\n"
+            )
+
+            val ok = synchronized(jniLock) {
+                TProxyService.TProxyStartService(cfg.absolutePath, hevTunFd)
+            }
+            if (!ok) {
+                lastError = "hev 터널 시작 실패"
+                AppLog.e("vpn", "TProxyStartService 실패")
+                stopTunnel()
+                stopSelf()
+                return
+            }
+            started = true
+            running = true
+            currentActiveMode = mode
+            lastError = ""
+            AppLog.i("vpn", "터널 시작: host=$targetHost:$targetPort mode=$mode fw=${FirewallManager.summaryText(this)}")
+            startStats()
+        } catch (t: Throwable) {
+            lastError = t.message ?: t.javaClass.simpleName
+            AppLog.e("vpn", "터널 시작 실패", t)
+            stopTunnel()
+            stopSelf()
+        }
+    }
+
+    private fun startStats() {
+        statsThread = thread(isDaemon = true) {
+            try {
+                while (!Thread.currentThread().isInterrupted && running) {
+                    Thread.sleep(5000)
+                    val s = getStatsSafe() ?: continue
+                    if (s.size >= 4) AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
+                }
+            } catch (_: InterruptedException) {
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun stopTunnel() {
+        statsThread?.interrupt()
+        statsThread = null
+        running = false
+        currentActiveMode = ""
+        if (started) {
+            started = false
+            synchronized(jniLock) {
+                try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+            }
+            try { Thread.sleep(200) } catch (_: Exception) {}
+        }
+        try { tunBridge?.stop() } catch (_: Throwable) {}
+        tunBridge = null
+        try { pfd?.close() } catch (_: Exception) {}
+        pfd = null
+        try { localSocks?.stop() } catch (_: Throwable) {}
+        localSocks = null
+        localSocksInstance = null
+    }
+
+    override fun onRevoke() {
+        stopTunnel()
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        stopTunnel()
+        super.onDestroy()
+    }
+
+    companion object {
+        private val jniLock = Any()
+        @Volatile var running = false
+        @Volatile var currentActiveMode = ""
+        @Volatile var lastError = ""
+        @Volatile var localSocksInstance: Socks5Server? = null
+
+        fun getStatsSafe(): LongArray? {
+            if (!running) return null
+            return synchronized(jniLock) {
+                if (!running) return@synchronized null
+                try {
+                    TProxyService.TProxyGetStats()
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
+    }
+}
+EOF_MYINTERNET_FILE_4
+echo "Updated: app/src/main/java/com/myinternet/share/BraveVPNService.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/WireGuardService.kt")"
+cat <<'EOF_MYINTERNET_FILE_5' > "app/src/main/java/com/myinternet/share/WireGuardService.kt"
+package com.myinternet.share
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.IBinder
+import com.wireguard.android.backend.Backend
+import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
+import com.wireguard.config.Config
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.concurrent.Executors
+
+class WireGuardService : Service() {
+    private var backend: Backend? = null
+    private var tunnel: Tunnel? = null
+    @Volatile private var started = false
+    @Volatile private var starting = false
+    @Volatile private var stopping = false
+    private val executor = Executors.newSingleThreadExecutor()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            "start" -> {
+                lastError = ""
+                val confPath = intent.getStringExtra("confPath")
+                if (confPath.isNullOrEmpty() || VpnService.prepare(this) != null) {
+                    lastError = "VPN 권한 또는 설정 파일이 없습니다."
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                promoteForeground()
+                startWg(confPath, startId)
+            }
+            "stop" -> stopWg(startId)
+            else -> {
+                if (!running) stopSelf(startId)
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun promoteForeground() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.createNotificationChannel(
+                    NotificationChannel("wg_channel", "WireGuard 상태", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+            val fwHint = if (FirewallManager.isEnabled(this) && FirewallManager.isApplyToWireGuard(this))
+                " · 방화벽 활성" else ""
+            val n = Notification.Builder(this, "wg_channel")
+                .setContentTitle("MyInternet WireGuard 실행 중")
+                .setContentText("외부 IP 우회 터널 유지 중$fwHint")
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setOngoing(true)
+                .build()
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(3, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(3, n)
+            }
+            AppLog.i("wg", "promoteForeground 완료")
+        } catch (t: Throwable) {
+            AppLog.e("wg", "promoteForeground 실패", t)
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (running) {
+            val f = File(filesDir, "wg.conf")
+            if (f.exists()) {
+                val restartIntent = Intent(applicationContext, WireGuardService::class.java).apply {
+                    action = "start"
+                    putExtra("confPath", f.absolutePath)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(restartIntent)
+                else startService(restartIntent)
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun startWg(confPath: String, startId: Int) {
+        if (started || starting || stopping) return
+        starting = true
+        try {
+            executor.execute {
+                try {
+                    val f = File(confPath)
+                    if (!f.exists()) {
+                        lastError = "wg.conf 파일을 찾을 수 없습니다."
+                        starting = false
+                        stopSelf(startId)
+                        return@execute
+                    }
+                    val rawConf = f.readText()
+                    val finalConf = FirewallManager.applyToWireGuardConfig(this, rawConf)
+                    val cfg = ByteArrayInputStream(finalConf.toByteArray(Charsets.UTF_8)).use {
+                        Config.parse(it)
+                    }
+                    val newBackend = GoBackend(this)
+                    val newTunnel = object : Tunnel {
+                        override fun getName() = "myinternet-wg"
+                        override fun onStateChange(newState: Tunnel.State) {
+                            running = newState == Tunnel.State.UP
+                            started = running
+                        }
+                    }
+                    backend = newBackend
+                    tunnel = newTunnel
+                    newBackend.setState(newTunnel, Tunnel.State.UP, cfg)
+                    running = true
+                    started = true
+                    starting = false
+                    lastError = ""
+                    AppLog.i("wg", "WireGuard 시작 완료")
+                } catch (t: Throwable) {
+                    lastError = t.message ?: t.javaClass.simpleName
+                    AppLog.e("wg", "WireGuard 시작 실패", t)
+                    running = false
+                    started = false
+                    starting = false
+                    backend = null
+                    tunnel = null
+                    if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                    else @Suppress("DEPRECATION") stopForeground(true)
+                    stopSelf(startId)
+                }
+            }
+        } catch (t: Throwable) {
+            starting = false
+            AppLog.e("wg", "executor 실행 실패", t)
+            stopSelf(startId)
+        }
+    }
+
+    private fun stopWg(startId: Int) {
+        if (stopping) return
+        stopping = true
+        try {
+            executor.execute {
+                try {
+                    val b = backend
+                    val t = tunnel
+                    if (b != null && t != null) b.setState(t, Tunnel.State.DOWN, null)
+                } catch (t: Throwable) {
+                    AppLog.e("wg", "WireGuard 중지 중 오류", t)
+                } finally {
+                    running = false
+                    started = false
+                    starting = false
+                    stopping = false
+                    backend = null
+                    tunnel = null
+                    if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                    else @Suppress("DEPRECATION") stopForeground(true)
+                    stopSelf(startId)
+                }
+            }
+        } catch (_: Throwable) {
+            running = false
+            started = false
+            stopping = false
+            stopSelf(startId)
+        }
+    }
+
+    override fun onDestroy() {
+        val b = backend
+        val t = tunnel
+        if (b != null && t != null && (started || running)) {
+            try {
+                b.setState(t, Tunnel.State.DOWN, null)
+            } catch (_: Throwable) {}
+        }
+        backend = null
+        tunnel = null
+        running = false
+        started = false
+        starting = false
+        stopping = false
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
+    companion object {
+        @Volatile var running = false
+        @Volatile var lastError = ""
+    }
+}
+EOF_MYINTERNET_FILE_5
+echo "Updated: app/src/main/java/com/myinternet/share/WireGuardService.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/Socks5Server.kt")"
+cat <<'EOF_MYINTERNET_FILE_6' > "app/src/main/java/com/myinternet/share/Socks5Server.kt"
+package com.myinternet.share
+
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.*
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
+import kotlin.concurrent.thread
+
+class Socks5Server(private val port: Int, private val bindHost: String? = null) {
+    private data class DnsEntry(val addrs: List<InetAddress>, val expiresAt: Long)
+
+    private var server: ServerSocket? = null
+    private val pool = Executors.newCachedThreadPool()
+    private val connectionLimit = java.util.concurrent.Semaphore(300)
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
+    @Volatile private var running = false
+    @Volatile var boundPort: Int = port
+        private set
+    val activeConnections = AtomicInteger(0)
+
+    private val dnsCache = object : LinkedHashMap<String, DnsEntry>(200, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DnsEntry>?): Boolean {
+            return size > 1000
+        }
+    }
+
+    fun clearDnsCache() {
+        synchronized(dnsCache) {
+            dnsCache.clear()
+        }
+    }
+
+    fun start() {
+        running = true
+        val ss = ServerSocket()
+        ss.reuseAddress = true
+        val addr = if (bindHost.isNullOrBlank()) InetSocketAddress(port) else InetSocketAddress(bindHost, port)
+        ss.bind(addr)
+        server = ss
+        boundPort = ss.localPort
+        AppLog.i("srv", "SOCKS5 서버 시작 ${bindHost ?: "*"}:$boundPort")
+        try {
+            if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
+                thread(isDaemon = true) { AdBlockFilterManager.load(App.instance) }
+            }
+        } catch (_: Throwable) {}
+        pool.execute {
+            while (running) {
+                try {
+                    val c = ss.accept()
+                    pool.execute { handle(c) }
+                } catch (e: Exception) {
+                    if (!running) break
+                    AppLog.e("srv", "accept 오류", e)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+        try { server?.close() } catch (_: Exception) {}
+        server = null
+        try {
+            for (s in activeSockets) {
+                try { s.close() } catch (_: Exception) {}
+            }
+            activeSockets.clear()
+        } catch (_: Exception) {}
+        try {
+            for (ds in activeDatagrams) {
+                try { ds.close() } catch (_: Exception) {}
+            }
+            activeDatagrams.clear()
+        } catch (_: Exception) {}
+        try { pool.shutdownNow() } catch (_: Exception) {}
+    }
+
+    private fun handle(c: Socket) {
+        if (!connectionLimit.tryAcquire()) {
+            AppLog.e("srv", "연결 거부: 최대 접속자 수 초과")
+            try { c.close() } catch (_: Exception) {}
+            return
+        }
+        activeConnections.incrementAndGet()
+        activeSockets.add(c)
+        try {
+            c.tcpNoDelay = true
+            c.keepAlive = true
+            c.soTimeout = 10000
+
+            val i = DataInputStream(c.getInputStream())
+            val o = c.getOutputStream()
+
+            if (i.readUnsignedByte() != 5) return
+            val n = i.readUnsignedByte()
+            i.readFully(ByteArray(n))
+            o.write(byteArrayOf(5, 0))
+            o.flush()
+
+            i.readUnsignedByte()
+            val cmd = i.readUnsignedByte()
+            i.readUnsignedByte()
+            val atyp = i.readUnsignedByte()
+            val host: String = when (atyp) {
+                1 -> InetAddress.getByAddress(ByteArray(4).also { i.readFully(it) }).hostAddress!!
+                3 -> String(ByteArray(i.readUnsignedByte()).also { i.readFully(it) })
+                4 -> InetAddress.getByAddress(ByteArray(16).also { i.readFully(it) }).hostAddress!!
+                else -> return
+            }
+            val dport = i.readUnsignedShort()
+
+            c.soTimeout = 0
+
+            when (cmd) {
+                1 -> tcpConnect(c, i, o, host, dport)
+                3 -> udpAssociate(c, i, o)
+                else -> reply(o, 7)
+            }
+        } catch (e: Exception) {
+            if (e !is java.io.EOFException && e !is SocketException) {
+                AppLog.e("srv", "세션 예외 ${e.javaClass.simpleName} ${e.message}")
+            }
+        } finally {
+            activeConnections.decrementAndGet()
+            activeSockets.remove(c)
+            try { c.close() } catch (_: Exception) {}
+            connectionLimit.release()
+        }
+    }
+
+    private fun reply(o: OutputStream, code: Int) {
+        o.write(byteArrayOf(5, code.toByte(), 0, 1, 0, 0, 0, 0, 0, 0))
+        o.flush()
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.isEmpty()) return false
+        if (host.contains(':')) return true
+        val parts = host.split('.')
+        return parts.size == 4 && parts.all { p ->
+            p.isNotEmpty() && p.length <= 3 && p.all { it in '0'..'9' } && (p.toIntOrNull() ?: 256) <= 255
+        }
+    }
+
+    private fun resolveViaDoh(host: String): List<InetAddress> {
+        var conn: HttpsURLConnection? = null
+        return try {
+            val q = URLEncoder.encode(host, "UTF-8")
+            val url = URL("https://1.1.1.1/dns-query?name=$q&type=A")
+            val c = (url.openConnection() as HttpsURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/dns-json")
+                connectTimeout = 1500
+                readTimeout = 1500
+                useCaches = false
+            }
+            conn = c
+            if (c.responseCode != 200) return emptyList()
+            val body = c.inputStream.bufferedReader().use { it.readText() }
+            val json = org.json.JSONObject(body)
+            val answers = json.optJSONArray("Answer") ?: return emptyList()
+            val out = ArrayList<InetAddress>()
+            for (idx in 0 until answers.length()) {
+                val obj = answers.optJSONObject(idx) ?: continue
+                if (obj.optInt("type", -1) != 1) continue
+                val ip = obj.optString("data", "").trim()
+                if (ip.isNotEmpty() && isIpLiteral(ip)) {
+                    try {
+                        out.add(InetAddress.getByName(ip))
+                    } catch (_: Exception) {}
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun resolve(host: String): List<InetAddress> {
+        if (isIpLiteral(host)) {
+            return listOf(InetAddress.getByName(host))
+        }
+        val useDoh = try {
+            FeatureFlags.isEnabled(App.instance, FeatureFlags.DNS_ENABLED)
+        } catch (_: Throwable) {
+            false
+        }
+        val cacheKey = "${if (useDoh) "doh" else "sys"}:$host"
+        val now = System.currentTimeMillis()
+        synchronized(dnsCache) {
+            val cached = dnsCache[cacheKey]
+            if (cached != null && cached.expiresAt > now) {
+                return cached.addrs
+            }
+        }
+        val dohAddrs = if (useDoh) resolveViaDoh(host) else emptyList()
+        val list = if (dohAddrs.isNotEmpty()) {
+            dohAddrs
+        } else {
+            InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+        if (list.isNotEmpty()) {
+            synchronized(dnsCache) {
+                dnsCache[cacheKey] = DnsEntry(list, now + 300_000L)
+            }
+        }
+        return list
+    }
+
+    private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
+        if (host.startsWith("198.18.")) { reply(o, 5); return }
+
+        try {
+            if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
+                if (AdBlockFilterManager.isBlocked(host)) {
+                    AppLog.i("srv", "광고 TCP 차단: $host:$dport")
+                    reply(o, 2)
+                    return
+                }
+            }
+        } catch (_: Throwable) {}
+
+        var r: Socket? = null
+        var err: Exception? = null
+        val startTime = System.currentTimeMillis()
+        try {
+            val addrs = resolve(host)
+            val v4Only = addrs.filterIsInstance<Inet4Address>()
+            val targets = if (v4Only.isNotEmpty()) v4Only.take(3) else addrs.take(3)
+
+            for (a in targets) {
+                if (System.currentTimeMillis() - startTime > 15000) {
+                    err = Exception("전체 타임아웃 15초 초과")
+                    break
+                }
+                val s = Socket()
+                try {
+                    s.tcpNoDelay = true
+                    s.keepAlive = true
+                    s.connect(InetSocketAddress(a, dport), 6000)
+                    r = s
+                    break
+                } catch (e: Exception) {
+                    err = e
+                    try { s.close() } catch (_: Exception) {}
+                }
+            }
+        } catch (e: Exception) { err = e }
+
+        val rs = r
+        if (rs == null) {
+            AppLog.e("srv", "CONNECT 실패 $host:$dport ${err?.javaClass?.simpleName}")
+            reply(o, 5)
+            return
+        }
+        activeSockets.add(rs)
+        reply(o, 0)
+        val t = thread(isDaemon = true) {
+            try { rs.getInputStream().copyTo(o, 65536) } catch (_: Exception) {}
+            try { c.shutdownOutput() } catch (_: Exception) {}
+        }
+        try { i.copyTo(rs.getOutputStream(), 65536) } catch (_: Exception) {}
+        try { rs.shutdownOutput() } catch (_: Exception) {}
+        try { rs.soTimeout = 30000 } catch (_: Exception) {}
+        t.join(30000)
+        activeSockets.remove(rs)
+        try { rs.close() } catch (_: Exception) {}
+    }
+
+    private fun sameAddress(a: InetAddress, b: InetAddress): Boolean {
+        fun norm(addr: InetAddress): ByteArray {
+            val bytes = addr.address
+            if (bytes.size == 16 &&
+                bytes.sliceArray(0..9).all { it.toInt() == 0 } &&
+                bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
+            ) {
+                return bytes.sliceArray(12..15)
+            }
+            return bytes
+        }
+        return norm(a).contentEquals(norm(b))
+    }
+
+    private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
+        val us = DatagramSocket(0)
+        activeDatagrams.add(us)
+        try { us.soTimeout = 60000 } catch (_: Exception) {}
+
+        val bnd = if (c.localAddress is Inet4Address) ByteArray(4) else ByteArray(16)
+        val rep = ByteArrayOutputStream()
+        rep.write(byteArrayOf(5, 0, 0, if (bnd.size == 4) 1 else 4))
+        rep.write(bnd)
+        rep.write(us.localPort ushr 8)
+        rep.write(us.localPort and 255)
+        o.write(rep.toByteArray())
+        o.flush()
+
+        val clientAddr: InetAddress = c.inetAddress
+        thread(isDaemon = true) {
+            val hdr = 22
+            val buf = ByteArray(65535 + hdr)
+            val p = DatagramPacket(buf, hdr, buf.size - hdr)
+            val sp = DatagramPacket(buf, 0)
+            var clientPort = -1
+            var lastActive = System.currentTimeMillis()
+            try {
+                while (running && !us.isClosed) {
+                    p.setData(buf, hdr, buf.size - hdr)
+                    try {
+                        us.receive(p)
+                        lastActive = System.currentTimeMillis()
+                    } catch (_: SocketTimeoutException) {
+                        if (System.currentTimeMillis() - lastActive > 60000) break
+                        continue
+                    }
+
+                    val len = p.length
+                    val end = hdr + len
+                    if (sameAddress(p.address, clientAddr) && (clientPort == -1 || p.port == clientPort)) {
+                        clientPort = p.port
+                        if (len < 10 || buf[hdr + 2].toInt() != 0) continue
+                        var idx = hdr + 3
+                        if (idx >= end) continue
+                        val at = buf[idx++].toInt() and 255
+                        val dst: InetAddress = when (at) {
+                            1 -> {
+                                if (idx + 6 > end) continue
+                                val a = buf.copyOfRange(idx, idx + 4)
+                                idx += 4
+                                InetAddress.getByAddress(a)
+                            }
+                            4 -> {
+                                if (idx + 18 > end) continue
+                                val a = buf.copyOfRange(idx, idx + 16)
+                                idx += 16
+                                InetAddress.getByAddress(a)
+                            }
+                            3 -> {
+                                if (idx + 1 > end) continue
+                                val l = buf[idx++].toInt() and 255
+                                if (idx + l + 2 > end) continue
+                                val h = String(buf, idx, l)
+                                idx += l
+                                try {
+                                    if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
+                                        if (AdBlockFilterManager.isBlocked(h)) {
+                                            AppLog.i("srv", "광고 UDP 차단: $h")
+                                            continue
+                                        }
+                                    }
+                                } catch (_: Throwable) {}
+                                try { resolve(h).first() } catch (_: Exception) { continue }
+                            }
+                            else -> continue
+                        }
+                        if (idx + 2 > end) continue
+                        val dp = ((buf[idx].toInt() and 255) shl 8) or (buf[idx + 1].toInt() and 255)
+                        idx += 2
+                        sp.setData(buf, idx, end - idx)
+                        sp.address = dst
+                        sp.port = dp
+                        us.send(sp)
+                    } else if (clientPort != -1) {
+                        val a = p.address.address
+                        val hl = 4 + a.size + 2
+                        if (hl > hdr || len > buf.size - hdr) continue
+                        val st = hdr - hl
+                        buf[st] = 0; buf[st + 1] = 0; buf[st + 2] = 0
+                        buf[st + 3] = (if (a.size == 4) 1 else 4).toByte()
+                        System.arraycopy(a, 0, buf, st + 4, a.size)
+                        buf[st + 4 + a.size] = (p.port ushr 8).toByte()
+                        buf[st + 5 + a.size] = (p.port and 255).toByte()
+                        sp.setData(buf, st, hl + len)
+                        sp.address = clientAddr
+                        sp.port = clientPort
+                        us.send(sp)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                activeDatagrams.remove(us)
+                try { us.close() } catch (_: Exception) {}
+            }
+        }
+        try { while (i.read() >= 0) { } } catch (_: Exception) {}
+        activeDatagrams.remove(us)
+        try { us.close() } catch (_: Exception) {}
+    }
+}
+EOF_MYINTERNET_FILE_6
+echo "Updated: app/src/main/java/com/myinternet/share/Socks5Server.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/AdBlockFilterManager.kt")"
+cat <<'EOF_MYINTERNET_FILE_7' > "app/src/main/java/com/myinternet/share/AdBlockFilterManager.kt"
+package com.myinternet.share
+
+import android.content.Context
+import java.util.concurrent.ConcurrentHashMap
+
+object AdBlockFilterManager {
+    private val blockedDomains = ConcurrentHashMap.newKeySet<String>()
+    private val whitelist = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var loaded = false
+
+    // ★ 게임사 키워드 (자동 화이트리스트)
+    private val gameKeywords = listOf(
+        "netmarble", "nexon", "ncsoft", "nhn", "kakao", "smilegate",
+        "gamewith", "unity3d", "pubg", "supercell",
+        "roblox", "mihoyo", "hoyoverse", "krafton", "gravity", "linecorp",
+        "plaync", "pearlabyss", "wemade", "neowiz", "com2us",
+        "gamevil", "devsisters", "riot", "epicgames",
+        "tencent", "netease", "bandai", "sega", "square-enix", "capcom",
+        "steam", "playstation", "nintendo", "xboxlive", "battle.net"
+    )
+
+    fun load(context: Context) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
+            try {
+                context.assets.open("adguard_dns_filter.txt").bufferedReader().useLines { lines ->
+                    lines.forEach { rawLine ->
+                        val trimmed = rawLine.trim()
+                        if (trimmed.isEmpty() || trimmed.startsWith("!") || trimmed.startsWith("#") || trimmed.startsWith("@@")) {
+                            return@forEach
+                        }
+                        val noComment = trimmed.substringBefore('#').trim()
+                        val parts = noComment.split(Regex("\\s+"))
+                        val domain = when {
+                            parts.size >= 2 && (parts[0] == "0.0.0.0" || parts[0] == "127.0.0.1") -> parts[1]
+                            noComment.startsWith("||") -> {
+                                val body = noComment.removePrefix("||")
+                                    .substringBefore('^')
+                                    .substringBefore('$')
+                                    .trim()
+                                if (body.contains('/') || body.contains('*')) null else body
+                            }
+                            else -> null
+                        }
+                        if (!domain.isNullOrBlank() && domain != "localhost" && domain.contains('.')) {
+                            blockedDomains.add(domain.lowercase())
+                        }
+                    }
+                }
+                context.getSharedPreferences("adblock_whitelist", Context.MODE_PRIVATE)
+                    .getStringSet("domains", emptySet())
+                    ?.forEach { whitelist.add(it.lowercase()) }
+                loaded = true
+                AppLog.i("adblock", "AdGuard: ${blockedDomains.size}개 차단 / ${whitelist.size}개 허용")
+            } catch (t: Throwable) {
+                AppLog.e("adblock", "필터 로드 실패", t)
+            }
+        }
+    }
+
+    fun isBlocked(domain: String): Boolean {
+        val d = domain.lowercase()
+        if (isWhitelisted(d)) return false
+        if (gameKeywords.any { d.contains(it) }) {
+            addToWhitelist(d)
+            AppLog.i("adblock", "게임 자동 허용: $d")
+            return false
+        }
+        if (blockedDomains.contains(d)) return true
+        var idx = d.indexOf('.')
+        while (idx > 0) {
+            if (blockedDomains.contains(d.substring(idx + 1))) return true
+            idx = d.indexOf('.', idx + 1)
+        }
+        return false
+    }
+
+    private fun isWhitelisted(domain: String): Boolean {
+        if (whitelist.contains(domain)) return true
+        var idx = domain.indexOf('.')
+        while (idx > 0) {
+            if (whitelist.contains(domain.substring(idx + 1))) return true
+            idx = domain.indexOf('.', idx + 1)
+        }
+        return false
+    }
+
+    fun addToWhitelist(domain: String) {
+        val d = domain.lowercase()
+        if (whitelist.add(d)) {
+            try {
+                App.instance.getSharedPreferences("adblock_whitelist", Context.MODE_PRIVATE)
+                    .edit().putStringSet("domains", HashSet(whitelist)).apply()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun whitelistSize(): Int = whitelist.size
+    fun size(): Int = blockedDomains.size
+}
+EOF_MYINTERNET_FILE_7
+echo "Updated: app/src/main/java/com/myinternet/share/AdBlockFilterManager.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/NetUtil.kt")"
+cat <<'EOF_MYINTERNET_FILE_8' > "app/src/main/java/com/myinternet/share/NetUtil.kt"
+package com.myinternet.share
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import java.io.File
+import java.net.Inet4Address
+
+object NetUtil {
+    const val FALLBACK = "192.168.43.1"
+
+    fun serverHostFromNetwork(ctx: Context, network: Network): String {
+        try {
+            val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val lp = cm.getLinkProperties(network) ?: return serverHost(ctx)
+            for (r in lp.routes) {
+                val g = r.gateway
+                if (r.isDefaultRoute && g is Inet4Address && !g.isAnyLocalAddress) return g.hostAddress!!
+            }
+            for (la in lp.linkAddresses) {
+                val a = la.address
+                if (a is Inet4Address && !a.isLoopbackAddress) {
+                    val b = a.address
+                    return "${b[0].toInt() and 255}.${b[1].toInt() and 255}.${b[2].toInt() and 255}.1"
+                }
+            }
+        } catch (_: Throwable) {}
+        return serverHost(ctx)
+    }
+
+    fun serverHost(ctx: Context): String {
+        try {
+            val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                val lp = cm.getLinkProperties(n) ?: continue
+                for (r in lp.routes) {
+                    val g = r.gateway
+                    if (r.isDefaultRoute && g is Inet4Address && !g.isAnyLocalAddress) return g.hostAddress!!
+                }
+                for (la in lp.linkAddresses) {
+                    val a = la.address
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
+                        val b = a.address
+                        return "${b[0].toInt() and 255}.${b[1].toInt() and 255}.${b[2].toInt() and 255}.1"
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return FALLBACK
+    }
+
+    fun saveWgConf(ctx: Context, conf: String) {
+        File(ctx.filesDir, "wg.conf").writeText(conf)
+    }
+
+    fun loadWgConf(ctx: Context): String {
+        val f = File(ctx.filesDir, "wg.conf")
+        return if (f.exists()) f.readText() else ""
+    }
+}
+EOF_MYINTERNET_FILE_8
+echo "Updated: app/src/main/java/com/myinternet/share/NetUtil.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/Socks5Test.kt")"
+cat <<'EOF_MYINTERNET_FILE_9' > "app/src/main/java/com/myinternet/share/Socks5Test.kt"
+package com.myinternet.share
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import java.io.BufferedReader
+import java.io.DataInputStream
+import java.io.InputStreamReader
+import java.net.*
+import javax.net.SocketFactory
+
+object Socks5Test {
+    private fun getWifiSocketFactory(ctx: Context): SocketFactory? {
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return n.socketFactory
+                }
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    fun tcp(ctx: Context?, host: String, port: Int): String {
+        var s: Socket? = null
+        return try {
+            val factory = ctx?.let { getWifiSocketFactory(it) }
+            val sock: Socket = factory?.createSocket() ?: Socket()
+            s = sock
+            sock.connect(InetSocketAddress(host, port), 5000)
+            sock.soTimeout = 5000
+            val o = sock.getOutputStream()
+            val i = DataInputStream(sock.getInputStream())
+            o.write(byteArrayOf(5, 1, 0))
+            o.flush()
+            val r = ByteArray(2)
+            i.readFully(r)
+            if (r[0].toInt() != 5 || r[1].toInt() != 0) return "핸드셰이크 실패"
+            o.write(byteArrayOf(5, 1, 0, 1, 1, 1, 1, 1, 0, 80))
+            o.flush()
+            val rep = ByteArray(10)
+            i.readFully(rep)
+            if (rep[1].toInt() != 0) return "CONNECT 실패 코드 ${rep[1]}"
+            o.write("HEAD / HTTP/1.0\r\nHost: 1.1.1.1\r\n\r\n".toByteArray())
+            o.flush()
+            val line = BufferedReader(InputStreamReader(i)).readLine()
+            "OK ($line)"
+        } catch (e: Exception) {
+            "실패: ${e.javaClass.simpleName} ${e.message}"
+        } finally {
+            try { s?.close() } catch (_: Exception) {}
+        }
+    }
+
+    fun udp(ctx: Context?, host: String, port: Int): String {
+        var s: Socket? = null
+        var ds: DatagramSocket? = null
+        return try {
+            val factory = ctx?.let { getWifiSocketFactory(it) }
+            val sock: Socket = factory?.createSocket() ?: Socket()
+            s = sock
+            sock.connect(InetSocketAddress(host, port), 5000)
+            sock.soTimeout = 5000
+            val o = sock.getOutputStream()
+            val i = DataInputStream(sock.getInputStream())
+            o.write(byteArrayOf(5, 1, 0))
+            o.flush()
+            val r = ByteArray(2)
+            i.readFully(r)
+            o.write(byteArrayOf(5, 3, 0, 1, 0, 0, 0, 0, 0, 0))
+            o.flush()
+            val rep = ByteArray(10)
+            i.readFully(rep)
+            if (rep[1].toInt() != 0) return "ASSOCIATE 실패 코드 ${rep[1]}"
+            val up = ((rep[8].toInt() and 255) shl 8) or (rep[9].toInt() and 255)
+            val dns = byteArrayOf(
+                0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                7, 101, 120, 97, 109, 112, 108, 101, 3, 99, 111, 109, 0, 0, 1, 0, 1
+            )
+            val hdr = byteArrayOf(0, 0, 0, 1, 8, 8, 8, 8, 0, 53)
+            val pkt = hdr + dns
+            ds = DatagramSocket()
+            try {
+                if (ctx != null) {
+                    val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    for (n in cm.allNetworks) {
+                        val caps = cm.getNetworkCapabilities(n) ?: continue
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            n.bindSocket(ds)
+                            break
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+            ds.soTimeout = 4000
+            ds.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(host), up))
+            val buf = ByteArray(2048)
+            val rp = DatagramPacket(buf, buf.size)
+            ds.receive(rp)
+            "OK (응답 ${rp.length}바이트)"
+        } catch (e: Exception) {
+            "실패: ${e.javaClass.simpleName} ${e.message}"
+        } finally {
+            try { s?.close() } catch (_: Exception) {}
+            try { ds?.close() } catch (_: Exception) {}
+        }
+    }
+}
+EOF_MYINTERNET_FILE_9
+echo "Updated: app/src/main/java/com/myinternet/share/Socks5Test.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/LocalHotspot.kt")"
+cat <<'EOF_MYINTERNET_FILE_10' > "app/src/main/java/com/myinternet/share/LocalHotspot.kt"
+package com.myinternet.share
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.net.wifi.SoftApConfiguration
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+
+object LocalHotspot {
+    @Volatile var reservation: WifiManager.LocalOnlyHotspotReservation? = null
+    @Volatile var ssid = ""
+    @Volatile var pass = ""
+    @Volatile var sec = "WPA"
+    @Volatile var state = "중지"
+    @Volatile private var isStarting = false
+    @Volatile private var stopRequested = false
+    @Volatile private var onStoppedCallback: (() -> Unit)? = null
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    fun start(context: Context, onStoppedUi: (() -> Unit)? = null, onDone: (Boolean) -> Unit) {
+        onStoppedCallback = onStoppedUi
+        val ctx = context.applicationContext
+        if (reservation != null) {
+            onDone(true)
+            return
+        }
+        if (isStarting) {
+            onDone(false)
+            return
+        }
+        isStarting = true
+        stopRequested = false
+        val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        state = "시작 중"
+        try {
+            wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                override fun onStarted(r: WifiManager.LocalOnlyHotspotReservation) {
+                    isStarting = false
+                    if (stopRequested) {
+                        try { r.close() } catch (_: Throwable) {}
+                        state = "중지"
+                        Handler(Looper.getMainLooper()).post { onDone(false) }
+                        return
+                    }
+                    reservation = r
+                    try {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            val c = r.softApConfiguration
+                            ssid = c.ssid ?: ""
+                            pass = c.passphrase ?: ""
+                            sec = if (c.securityType == SoftApConfiguration.SECURITY_TYPE_WPA3_SAE) "SAE" else "WPA"
+                        } else {
+                            val c = r.wifiConfiguration
+                            ssid = c?.SSID ?: ""
+                            pass = c?.preSharedKey ?: ""
+                        }
+                    } catch (t: Throwable) {
+                        AppLog.e("hotspot", "설정 읽기 실패", t)
+                    }
+                    state = "실행 중"
+                    AppLog.i("hotspot", "로컬 핫스팟 시작 ssid=$ssid")
+                    Handler(Looper.getMainLooper()).post { onDone(true) }
+                }
+
+                override fun onStopped() {
+                    isStarting = false
+                    reservation = null
+                    state = "중지"
+                    ssid = ""
+                    pass = ""
+                    AppLog.i("hotspot", "로컬 핫스팟 중지됨")
+                    Handler(Looper.getMainLooper()).post { onStoppedCallback?.invoke() }
+                }
+
+                override fun onFailed(reason: Int) {
+                    isStarting = false
+                    reservation = null
+                    state = "실패(코드 $reason)"
+                    AppLog.e("hotspot", "로컬 핫스팟 실패 reason=$reason")
+                    Handler(Looper.getMainLooper()).post { onDone(false) }
+                }
+            }, Handler(Looper.getMainLooper()))
+        } catch (t: Throwable) {
+            isStarting = false
+            state = "예외: ${t.javaClass.simpleName}"
+            AppLog.e("hotspot", "startLocalOnlyHotspot 예외", t)
+            Handler(Looper.getMainLooper()).post { onDone(false) }
+        }
+    }
+
+    fun stop() {
+        stopRequested = true
+        isStarting = false
+        onStoppedCallback = null
+        try { reservation?.close() } catch (_: Throwable) {}
+        reservation = null
+        ssid = ""
+        pass = ""
+        state = "중지"
+        AppLog.i("hotspot", "로컬 핫스팟 중지 요청")
+    }
+}
+EOF_MYINTERNET_FILE_10
+echo "Updated: app/src/main/java/com/myinternet/share/LocalHotspot.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/AppLog.kt")"
+cat <<'EOF_MYINTERNET_FILE_11' > "app/src/main/java/com/myinternet/share/AppLog.kt"
+package com.myinternet.share
+
+import android.content.Context
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+object AppLog {
+    private var file: File? = null
+    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    private const val MAX = 400_000L
+
+    private val fileLock = Any()
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AppLog-IO").apply { isDaemon = true }
+    }
+
+    fun init(ctx: Context) {
+        if (file == null) file = File(ctx.applicationContext.filesDir, "app.log")
+    }
+
+    fun log(level: String, tag: String, msg: String, t: Throwable? = null) {
+        android.util.Log.println(if (level == "E") android.util.Log.ERROR else android.util.Log.INFO, "MI-$tag", msg)
+        val f = file ?: return
+        val timestamp = fmt.format(Date())
+        val trace = if (t != null) android.util.Log.getStackTraceString(t) else null
+
+        ioExecutor.execute {
+            synchronized(fileLock) {
+                try {
+                    if (f.length() > MAX) {
+                        val txt = f.readText()
+                        f.writeText(txt.takeLast((MAX / 2).toInt()))
+                    }
+                    val sb = StringBuilder()
+                    sb.append(timestamp).append(' ').append(level).append('/').append(tag).append(": ").append(msg).append('\n')
+                    if (trace != null) sb.append(trace).append('\n')
+                    f.appendText(sb.toString())
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun i(tag: String, msg: String) = log("I", tag, msg)
+    fun e(tag: String, msg: String, t: Throwable? = null) = log("E", tag, msg, t)
+
+    fun readFile(ctx: Context, name: String): String = synchronized(fileLock) {
+        try {
+            val f = File(ctx.filesDir, name)
+            if (f.exists()) f.readText() else "(없음)"
+        } catch (e: Exception) { "(읽기 실패: ${e.message})" }
+    }
+
+    private fun runCmdWithTimeout(cmd: Array<String>): String {
+        var p: Process? = null
+        return try {
+            p = Runtime.getRuntime().exec(cmd)
+            Thread { try { p.errorStream.bufferedReader().readText() } catch (_: Exception) {} }.start()
+            val out = p.inputStream.bufferedReader().readText()
+            p.waitFor(3, TimeUnit.SECONDS)
+            out
+        } catch (e: Exception) {
+            "(실행 실패: ${e.message})"
+        } finally {
+            try { p?.destroy() } catch (_: Exception) {}
+        }
+    }
+
+    fun readLogcat(): String = runCmdWithTimeout(arrayOf("logcat", "-d", "-v", "time", "-t", "500"))
+
+    fun readCrashBuffer(): String = runCmdWithTimeout(arrayOf("logcat", "-d", "-b", "crash", "-v", "time", "-t", "200"))
+
+    fun clear(ctx: Context, onDone: (() -> Unit)? = null) {
+        ioExecutor.execute {
+            synchronized(fileLock) {
+                try { File(ctx.filesDir, "app.log").delete() } catch (_: Exception) {}
+                try { File(ctx.filesDir, "hev.log").delete() } catch (_: Exception) {}
+                try {
+                    val p = Runtime.getRuntime().exec(arrayOf("logcat", "-c"))
+                    p.waitFor(2, TimeUnit.SECONDS)
+                    p.destroy()
+                } catch (_: Exception) {}
+            }
+            onDone?.invoke()
+        }
+    }
+}
+EOF_MYINTERNET_FILE_11
+echo "Updated: app/src/main/java/com/myinternet/share/AppLog.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/LogActivity.kt")"
+cat <<'EOF_MYINTERNET_FILE_12' > "app/src/main/java/com/myinternet/share/LogActivity.kt"
+package com.myinternet.share
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Typeface
+import android.os.Bundle
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+
+class LogActivity : Activity() {
+    private lateinit var tv: TextView
+    private lateinit var scroll: ScrollView
+    private var text = ""
+    @Volatile private var isLoading = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val pad = (8 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun btn(t: String, f: () -> Unit) {
+            row.addView(
+                Button(this).apply { this.text = t; setOnClickListener { f() } },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+        }
+        btn("새로고침") { load() }
+        btn("복사") { copy() }
+        btn("공유") { share() }
+        btn("지우기") {
+            AppLog.clear(this) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) load()
+                }
+            }
+        }
+        root.addView(row)
+
+        tv = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        scroll = ScrollView(this).apply { addView(tv) }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        load()
+    }
+
+    private fun load() {
+        if (isLoading) return
+        isLoading = true
+        tv.text = "불러오는 중..."
+        Thread {
+            try {
+                val sb = StringBuilder()
+                sb.append("=== app.log ===\n").append(AppLog.readFile(this, "app.log"))
+                sb.append("\n=== hev.log ===\n").append(AppLog.readFile(this, "hev.log"))
+                sb.append("\n=== crash 버퍼 ===\n").append(AppLog.readCrashBuffer())
+                sb.append("\n=== logcat (이 앱) ===\n").append(AppLog.readLogcat())
+                text = sb.toString().takeLast(200_000)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        tv.text = text
+                        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                    }
+                }
+            } catch (t: Throwable) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        tv.text = "로그 불러오기 실패: ${t.message}"
+                    }
+                }
+            } finally {
+                isLoading = false
+            }
+        }.start()
+    }
+
+    private fun copy() {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("myinternet log", text))
+        Toast.makeText(this, "로그를 복사했습니다", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun share() {
+        val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+        startActivity(Intent.createChooser(i, "로그 공유"))
+    }
+}
+EOF_MYINTERNET_FILE_12
+echo "Updated: app/src/main/java/com/myinternet/share/LogActivity.kt"
+
+mkdir -p "$(dirname "app/src/main/java/com/myinternet/share/MainActivity.kt")"
+cat <<'EOF_MYINTERNET_FILE_13' > "app/src/main/java/com/myinternet/share/MainActivity.kt"
+package com.myinternet.share
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import com.google.zxing.integration.android.IntentIntegrator
+import com.google.zxing.integration.android.IntentResult
+import kotlin.concurrent.thread
+
+class MainActivity : Activity() {
+    private lateinit var hostEt: EditText
+    private lateinit var statusTitle: TextView
+    private lateinit var statusDesc: TextView
+    private lateinit var btnServer: Button
+    private lateinit var btnClientUdp: Button
+    private lateinit var btnClientTcp: Button
+    private lateinit var btnDisconnect: Button
+    private lateinit var btnScan: Button
+    private lateinit var btnExitApp: Button
+    private lateinit var btnLocalGuard: Button
+    private lateinit var qrView: ImageView
+    private lateinit var statsText: TextView
+    private var firewallStatusTv: TextView? = null
+    private var adblockStatusTv: TextView? = null
+    private var dnsStatusTv: TextView? = null
+
+    private var lastQr = ""
+    private var isConnecting = false
+    private var selectedMode = "udp"
+    private var btnWg: Button? = null
+    private var wgConfEt: EditText? = null
+    private var btnWgStop: Button? = null
+    private var pendingHost = ""
+    private var pendingNetwork: android.net.Network? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+
+    private var lastTx = 0L
+    private var lastRx = 0L
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    private val timeoutRunnable = Runnable {
+        if (isConnecting) {
+            isConnecting = false
+            updateStatus("연결 시간 초과", "다시 시도해 주세요", Color.RED)
+            refresh()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestNecessaryPermissions()
+        buildPremiumUI()
+        startStatsUpdater()
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        if (!BraveVPNService.running) {
+            val detected = NetUtil.serverHost(this)
+            if (hostEt.text.toString().isBlank() ||
+                hostEt.text.toString() == NetUtil.FALLBACK
+            ) {
+                hostEt.setText(detected)
+            }
+        }
+        firewallStatusTv?.text = FirewallManager.summaryText(this)
+        refresh()
+    }
+
+    private fun requestNecessaryPermissions() {
+        val perms = mutableListOf<String>()
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms += Manifest.permission.POST_NOTIFICATIONS
+            perms += Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            perms += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+
+        perms += Manifest.permission.CAMERA
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), 1)
+        }
+    }
+
+    private fun buildPremiumUI() {
+        val d = resources.displayMetrics.density
+        val pad = (20 * d).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            setBackgroundColor(Color.parseColor("#F5F7FA"))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "MyInternet"
+            textSize = 26f
+            setTextColor(Color.parseColor("#0D47A1"))
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(pad, pad, pad, pad)
+            elevation = 8f
+        }
+
+        statusTitle = TextView(this).apply {
+            text = "대기 중"
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#333333"))
+            gravity = Gravity.CENTER
+        }
+
+        statusDesc = TextView(this).apply {
+            text = "아래 버튼을 눌러 시작하세요"
+            textSize = 13f
+            setTextColor(Color.parseColor("#666666"))
+            gravity = Gravity.CENTER
+            setPadding(0, 8, 0, 0)
+        }
+
+        statsText = TextView(this).apply {
+            text = "속도: - | 데이터: -"
+            textSize = 13f
+            setTextColor(Color.parseColor("#1565C0"))
+            gravity = Gravity.CENTER
+            setPadding(0, 12, 0, 0)
+            setTypeface(Typeface.MONOSPACE)
+        }
+
+        statusCard.addView(statusTitle)
+        statusCard.addView(statusDesc)
+        statusCard.addView(statsText)
+
+        root.addView(
+            statusCard,
+            LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, (16 * d).toInt(), 0, (16 * d).toInt())
+            }
+        )
+
+        btnServer = Button(this).apply {
+            text = "서버 시작 (데이터 폰 / S24+)"
+            textSize = 15f
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { startServerMode() }
+        }
+
+        root.addView(
+            btnServer,
+            LinearLayout.LayoutParams(-1, (56 * d).toInt()).apply {
+                setMargins(4, 0, 4, (12 * d).toInt())
+            }
+        )
+
+        hostEt = EditText(this).apply {
+            hint = "서버 IP 주소 (예: 192.168.43.1)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setText(NetUtil.serverHost(this@MainActivity))
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.WHITE)
+            setPadding(16, (12 * d).toInt(), 16, (12 * d).toInt())
+        }
+
+        root.addView(
+            hostEt,
+            LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(4, 0, 4, (10 * d).toInt())
+            }
+        )
+
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        btnClientUdp = Button(this).apply {
+            text = "🎮 UDP 연결\n(게임용)"
+            textSize = 15f
+            setBackgroundColor(Color.parseColor("#2E7D32"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { connectClientMode("udp") }
+        }
+
+        btnClientTcp = Button(this).apply {
+            text = "🛒 TCP 연결\n(롯데·H몰·웹용)"
+            textSize = 15f
+            setBackgroundColor(Color.parseColor("#00838F"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { connectClientMode("tcp") }
+        }
+
+        modeRow.addView(
+            btnClientUdp,
+            LinearLayout.LayoutParams(0, (68 * d).toInt(), 1f).apply {
+                setMargins(4, 0, 6, 0)
+            }
+        )
+
+        modeRow.addView(
+            btnClientTcp,
+            LinearLayout.LayoutParams(0, (68 * d).toInt(), 1f).apply {
+                setMargins(6, 0, 4, 0)
+            }
+        )
+
+        root.addView(modeRow)
+
+        btnDisconnect = Button(this).apply {
+            text = "클라이언트 연결 해제 (OFF)"
+            textSize = 15f
+            setBackgroundColor(Color.parseColor("#D32F2F"))
+            setTextColor(Color.WHITE)
+
+            setOnClickListener {
+                if (BraveVPNService.running || isConnecting) {
+                    stopClientSafely()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "현재 연결된 VPN이 없습니다.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+
+        root.addView(
+            btnDisconnect,
+            LinearLayout.LayoutParams(-1, (54 * d).toInt()).apply {
+                setMargins(4, (10 * d).toInt(), 4, 0)
+            }
+        )
+
+        btnScan = Button(this).apply {
+            text = "QR 코드 스캔하여 Wi-Fi 연결"
+            textSize = 14f
+            setBackgroundColor(Color.parseColor("#F57C00"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { startQrScanLegacy() }
+        }
+
+        root.addView(
+            btnScan,
+            LinearLayout.LayoutParams(-1, (48 * d).toInt()).apply {
+                setMargins(4, (10 * d).toInt(), 4, 0)
+            }
+        )
+
+        qrView = ImageView(this).apply {
+            visibility = View.GONE
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+
+        root.addView(
+            qrView,
+            LinearLayout.LayoutParams(
+                (190 * d).toInt(),
+                (190 * d).toInt()
+            ).apply {
+                gravity = Gravity.CENTER
+                setMargins(0, 16, 0, 16)
+            }
+        )
+
+        val wgLabel = TextView(this).apply {
+            text = "WireGuard (S24+ IP 변경용 client.conf)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#4A148C"))
+            setPadding(4, (18 * d).toInt(), 0, 4)
+        }
+
+        wgConfEt = EditText(this).apply {
+            hint = "[Interface]\nPrivateKey = ...\nAddress = ...\n\n[Peer]\nPublicKey = ...\nEndpoint = ...\nAllowedIPs = ..."
+            textSize = 11f
+            gravity = Gravity.START or Gravity.TOP
+            setSingleLine(false)
+            setLines(5)
+            setText(NetUtil.loadWgConf(this@MainActivity))
+            setBackgroundColor(Color.WHITE)
+            setPadding(16, 16, 16, 16)
+        }
+
+        val wgFileBtn = Button(this).apply {
+            text = "client.conf 파일 불러오기"
+            textSize = 13f
+            setBackgroundColor(Color.parseColor("#455A64"))
+            setTextColor(Color.WHITE)
+
+            setOnClickListener {
+                try {
+                    val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(i, 102)
+                } catch (t: Throwable) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "파일 선택기 오류: " + t.message,
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
+        val wgRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        btnWg = Button(this).apply {
+            text = "WireGuard ON"
+            textSize = 14f
+            setBackgroundColor(Color.parseColor("#6A1B9A"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { startWireGuard() }
+        }
+
+        btnWgStop = Button(this).apply {
+            text = "WireGuard OFF"
+            textSize = 14f
+            setBackgroundColor(Color.parseColor("#4A148C"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { stopWireGuard() }
+        }
+
+        wgRow.addView(
+            btnWg,
+            LinearLayout.LayoutParams(0, (50 * d).toInt(), 1f).apply {
+                setMargins(4, 0, 4, 0)
+            }
+        )
+
+        wgRow.addView(
+            btnWgStop,
+            LinearLayout.LayoutParams(0, (50 * d).toInt(), 1f).apply {
+                setMargins(4, 0, 4, 0)
+            }
+        )
+
+        root.addView(wgLabel)
+
+        root.addView(
+            wgFileBtn,
+            LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(4, 0, 4, 6)
+            }
+        )
+
+        root.addView(
+            wgConfEt,
+            LinearLayout.LayoutParams(-1, (120 * d).toInt()).apply {
+                setMargins(4, 0, 4, 8)
+            }
+        )
+
+        root.addView(wgRow)
+
+        btnExitApp = Button(this).apply {
+            text = "✕ 완전 종료 (모든 서버·VPN 끄고 앱 닫기)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setBackgroundColor(Color.parseColor("#263238"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { exitApplicationCompletely() }
+        }
+
+        root.addView(
+            btnExitApp,
+            LinearLayout.LayoutParams(-1, (52 * d).toInt()).apply {
+                setMargins(4, (18 * d).toInt(), 4, 4)
+            }
+        )
+
+        val utilRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        fun utilBtn(t: String, f: () -> Unit) =
+            Button(this).apply {
+                text = t
+                textSize = 12f
+                setBackgroundColor(Color.TRANSPARENT)
+                setTextColor(Color.parseColor("#1565C0"))
+                setOnClickListener { f() }
+            }
+
+        utilRow.addView(utilBtn("로그") { startActivity(Intent(this, LogActivity::class.java)) })
+        utilRow.addView(utilBtn("VPN 설정") { fallbackToSystemVpnSettings() })
+        utilRow.addView(utilBtn("와이파이") { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) })
+        utilRow.addView(utilBtn("연결 테스트") { runTest(hostEt.text.toString().trim()) })
+
+        root.addView(
+            utilRow,
+            LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, 8, 0, 0)
+            }
+        )
+
+        addFeatureToggleUI(root, d)
+
+        setContentView(ScrollView(this).apply {
+            addView(root)
+        })
+
+        refresh()
+    }
+
+    private fun exitApplicationCompletely() {
+        Toast.makeText(
+            this,
+            "모든 연결을 종료하고 앱을 닫습니다...",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        try {
+            LocalHotspot.stop()
+            stopService(Intent(this, ServerService::class.java))
+            stopClientSafely(silent = true)
+            if (WireGuardService.running) {
+                startService(Intent(this, WireGuardService::class.java).setAction("stop"))
+            } else {
+                stopService(Intent(this, WireGuardService::class.java))
+            }
+        } catch (_: Throwable) {}
+
+        var tries = 0
+        fun checkAndKill() {
+            val busy = BraveVPNService.running || WireGuardService.running || ServerService.running
+            if (!busy || tries >= 6) {
+                try {
+                    finishAndRemoveTask()
+                } catch (_: Throwable) {
+                    finish()
+                }
+                android.os.Process.killProcess(android.os.Process.myPid())
+            } else {
+                tries++
+                uiHandler.postDelayed({ checkAndKill() }, 250)
+            }
+        }
+        uiHandler.postDelayed({ checkAndKill() }, 300)
+    }
+
+    private fun startStatsUpdater() {
+        uiHandler.postDelayed(object : Runnable {
+            override fun run() {
+                try {
+                    refresh()
+
+                    if (BraveVPNService.running) {
+                        val stats = BraveVPNService.getStatsSafe()
+                        if (stats != null && stats.size >= 4) {
+                            val tx = stats[1]
+                            val rx = stats[3]
+
+                            val dTx = (tx - lastTx).coerceAtLeast(0L)
+                            val dRx = (rx - lastRx).coerceAtLeast(0L)
+
+                            fun formatBytes(b: Long): String {
+                                if (b < 1024) return "${b}B"
+                                if (b < 1024 * 1024) return String.format("%.1fKB", b / 1024.0)
+                                return String.format("%.1fMB", b / (1024.0 * 1024.0))
+                            }
+
+                            val srvSuffix = if (ServerService.running) " | 서버 세션: ${ServerService.activeClientCount}개" else ""
+                            statsText.text =
+                                "▼ ${formatBytes(dRx)}/s ▲ ${formatBytes(dTx)}/s | 누적: ${formatBytes(tx + rx)}$srvSuffix"
+
+                            lastTx = tx
+                            lastRx = rx
+                        }
+                    } else {
+                        if (BraveVPNService.lastError.isNotEmpty() && !isConnecting) {
+                            updateStatus("VPN 연결 실패", BraveVPNService.lastError, Color.RED)
+                        }
+                        if (ServerService.running) {
+                            val adblockInfo = if (FeatureFlags.isEnabled(this@MainActivity, FeatureFlags.ADBLOCK_ENABLED))
+                                " | 광고차단:${AdBlockFilterManager.size()}" else ""
+                            val wgInfo = if (WireGuardService.running) " | WG 활성" else ""
+                            statsText.text = "접속 세션: ${ServerService.activeClientCount}개$adblockInfo$wgInfo"
+                        } else if (WireGuardService.running) {
+                            statsText.text = "WireGuard VPN 작동 중"
+                        } else {
+                            statsText.text = "속도: - | 데이터: -"
+                        }
+                    }
+                } catch (_: Throwable) {}
+
+                uiHandler.postDelayed(this, 1000)
+            }
+        }, 1000)
+    }
+
+    private fun toggleLocalGuard() {
+        if (WireGuardService.running) {
+            Toast.makeText(this, "WireGuard가 실행 중입니다. 먼저 끄세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (BraveVPNService.running) {
+            if (BraveVPNService.currentActiveMode == "local") {
+                stopClientSafely()
+                return
+            }
+            updateStatus("모드 전환 중...", "이 폰 보호 VPN으로 전환하는 중", Color.parseColor("#F57C00"))
+            stopClientSafely(silent = true)
+            uiHandler.postDelayed({
+                selectedMode = "local"
+                pendingNetwork = null
+                requestVpnPermissionAndStart("127.0.0.1")
+            }, 700)
+            return
+        }
+        selectedMode = "local"
+        pendingNetwork = null
+        requestVpnPermissionAndStart("127.0.0.1")
+    }
+
+    private fun connectClientMode(mode: String) {
+        if (WireGuardService.running) {
+            Toast.makeText(this, "WireGuard를 먼저 끄세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val host = hostEt.text.toString().trim().ifEmpty {
+            NetUtil.serverHost(this).also { hostEt.setText(it) }
+        }
+
+        if (host.isEmpty()) {
+            Toast.makeText(this, "서버 IP를 입력하세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (BraveVPNService.running) {
+            updateStatus("모드 전환 중...", "기존 연결을 안전하게 해제하는 중", Color.parseColor("#F57C00"))
+            stopClientSafely(silent = true)
+            uiHandler.postDelayed({
+                selectedMode = mode
+                pendingNetwork = null
+                requestVpnPermissionAndStart(host)
+            }, 700)
+            return
+        }
+
+        selectedMode = mode
+        pendingNetwork = null
+        requestVpnPermissionAndStart(host)
+    }
+
+    private fun startQrScanLegacy() {
+        if (BraveVPNService.running) {
+            Toast.makeText(this, "VPN 연결 중에는 QR 스캔 불가. 먼저 연결 해제하세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val integrator = IntentIntegrator(this)
+        integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+        integrator.setPrompt("서버 폰의 Wi-Fi QR 코드를 스캔하세요")
+        integrator.setBeepEnabled(false)
+        integrator.setOrientationLocked(false)
+        integrator.initiateScan()
+    }
+
+    private fun handleWifiQr(qrText: String) {
+        try {
+            if (!qrText.startsWith("WIFI:")) {
+                val host = qrText.trim()
+                if (host.matches(Regex("^[0-9.]+(:[0-9]+)?$"))) {
+                    hostEt.setText(host.substringBefore(":"))
+                    connectClientMode("udp")
+                    return
+                }
+                updateStatus("QR 오류", "Wi-Fi QR이 아닙니다.", Color.RED)
+                return
+            }
+
+            val ssid = Regex("S:([^;]+)")
+                .find(qrText)
+                ?.groupValues
+                ?.get(1)
+                ?.replace("\\\\", "\\")
+                ?: return
+
+            val pass = Regex("P:([^;]+)")
+                .find(qrText)
+                ?.groupValues
+                ?.get(1)
+                ?.replace("\\\\", "\\")
+                ?: ""
+
+            updateStatus(
+                "와이파이 수동 연결 필요",
+                "설정에서 '$ssid' 연결 후 돌아와 UDP 또는 TCP를 누르세요.",
+                Color.parseColor("#F57C00")
+            )
+
+            Toast.makeText(this, "비밀번호가 클립보드에 복사되었습니다.", Toast.LENGTH_LONG).show()
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("wifi", pass))
+            startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+        } catch (t: Throwable) {
+            updateStatus("QR 오류", t.message ?: "해석 실패", Color.RED)
+        }
+    }
+
+    private fun startServerMode() {
+        if (ServerService.running) {
+            LocalHotspot.stop()
+            stopService(Intent(this, ServerService::class.java))
+            qrView.visibility = View.GONE
+            if (BraveVPNService.running) {
+                syncStatusSummary()
+            } else {
+                updateStatus("대기 중", "서버 중지됨", Color.parseColor("#333333"))
+            }
+        } else {
+            updateStatus("서버 시작 중...", "핫스팟 활성화 중", Color.parseColor("#F57C00"))
+            LocalHotspot.start(
+                this,
+                onStoppedUi = {
+                    runOnUiThread {
+                        qrView.visibility = View.GONE
+                        if (ServerService.running) {
+                            stopService(Intent(this, ServerService::class.java))
+                        }
+                        if (BraveVPNService.running) {
+                            syncStatusSummary()
+                        } else {
+                            updateStatus("대기 중", "핫스팟이 종료되어 서버를 중지했습니다.", Color.parseColor("#666666"))
+                        }
+                        refresh()
+                    }
+                }
+            ) { ok ->
+                if (ok) {
+                    try {
+                        val srvIntent = Intent(this, ServerService::class.java)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(srvIntent)
+                        } else {
+                            startService(srvIntent)
+                        }
+                        syncStatusSummary()
+                        showQr()
+                    } catch (t: Throwable) {
+                        updateStatus("오류", t.message ?: "실패", Color.RED)
+                    }
+                } else {
+                    updateStatus(
+                        "실패",
+                        "핫스팟 불가 (기존 핫스팟이 켜져 있다면 끄고 시도)",
+                        Color.RED
+                    )
+                }
+                refresh()
+            }
+        }
+        refresh()
+    }
+
+    private fun startWireGuard() {
+        val conf = wgConfEt?.text?.toString()?.trim() ?: ""
+
+        if (conf.isEmpty() || !conf.contains("[Interface]") || !conf.contains("[Peer]")) {
+            Toast.makeText(this, "client.conf 전체를 붙여넣으세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (BraveVPNService.running) {
+            Toast.makeText(this, "클라이언트 VPN을 먼저 끄세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        try {
+            NetUtil.saveWgConf(this, conf)
+            val f = java.io.File(filesDir, "wg.conf")
+            val prep = VpnService.prepare(this)
+            if (prep != null) {
+                pendingHost = "WG"
+                @Suppress("DEPRECATION")
+                startActivityForResult(prep, 101)
+            } else {
+                reallyStartWg(f.absolutePath)
+            }
+        } catch (t: Throwable) {
+            AppLog.e("ui", "WireGuard 시작 준비 실패", t)
+            Toast.makeText(this, "오류: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun reallyStartWg(confPath: String) {
+        try {
+            val f = java.io.File(confPath)
+            if (!f.exists() || f.length() < 50) {
+                Toast.makeText(this, "conf 파일이 비어있습니다", Toast.LENGTH_LONG).show()
+                return
+            }
+
+            val wgIntent = Intent(this, WireGuardService::class.java)
+                .setAction("start")
+                .putExtra("confPath", confPath)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(wgIntent)
+            } else {
+                startService(wgIntent)
+            }
+
+            updateStatus("WireGuard 연결 중...", "핸드셰이크 대기", Color.parseColor("#F57C00"))
+            refresh()
+
+            uiHandler.postDelayed({
+                if (WireGuardService.running) {
+                    updateStatus("WireGuard 연결됨", "S24+ 외부 IP 변경 적용됨", Color.parseColor("#6A1B9A"))
+                } else {
+                    val err = WireGuardService.lastError.ifEmpty { "로그 확인 필요" }
+                    updateStatus("WireGuard 실패", err, Color.RED)
+                }
+                refresh()
+            }, 3000)
+        } catch (t: Throwable) {
+            AppLog.e("ui", "WireGuard 서비스 시작 실패", t)
+            Toast.makeText(this, "서비스 시작 실패: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopWireGuard() {
+        try {
+            if (WireGuardService.running) {
+                startService(Intent(this, WireGuardService::class.java).setAction("stop"))
+            } else {
+                stopService(Intent(this, WireGuardService::class.java))
+            }
+        } catch (_: Throwable) {}
+
+        updateStatus("대기 중", "WireGuard 해제됨", Color.parseColor("#333333"))
+        uiHandler.postDelayed({ refresh() }, 500)
+    }
+
+    private fun stopClientSafely(silent: Boolean = false) {
+        try {
+            isConnecting = false
+            uiHandler.removeCallbacks(timeoutRunnable)
+
+            stopService(Intent(this, BraveVPNService::class.java))
+
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            try { cm.bindProcessToNetwork(null) } catch (_: Throwable) {}
+            wifiCallback?.let {
+                try { cm.unregisterNetworkCallback(it) } catch (_: Throwable) {}
+            }
+            wifiCallback = null
+            pendingNetwork = null
+
+            getSharedPreferences("ui_state", MODE_PRIVATE)
+                .edit()
+                .putBoolean("is_client", false)
+                .apply()
+
+            lastTx = 0L
+            lastRx = 0L
+
+            if (!silent) {
+                if (ServerService.running) {
+                    syncStatusSummary()
+                } else {
+                    updateStatus("대기 중", "VPN 연결이 완전히 해제되었습니다.", Color.parseColor("#455A64"))
+                }
+                Toast.makeText(this, "연결 해제 완료", Toast.LENGTH_SHORT).show()
+            }
+
+            uiHandler.postDelayed({ refresh() }, 350)
+        } catch (t: Throwable) {
+            AppLog.e("ui", "종료 중 오류", t)
+        }
+    }
+
+    private fun requestVpnPermissionAndStart(host: String) {
+        if (isConnecting) return
+        isConnecting = true
+
+        val label = if (selectedMode == "local") "이 폰 보호 VPN" else "${selectedMode.uppercase()} 모드"
+        updateStatus(
+            "연결 준비 중...",
+            "$label 로 연결 시도",
+            Color.parseColor("#F57C00")
+        )
+        refresh()
+
+        uiHandler.removeCallbacks(timeoutRunnable)
+        uiHandler.postDelayed(timeoutRunnable, 15000)
+
+        val prep = VpnService.prepare(this)
+        if (prep != null) {
+            pendingHost = host
+            @Suppress("DEPRECATION")
+            startActivityForResult(prep, 100)
+        } else {
+            startVpn(host)
+        }
+    }
+
+    private fun startVpn(host: String) {
+        try {
+            isConnecting = false
+            uiHandler.removeCallbacks(timeoutRunnable)
+
+            val intent = Intent(this, BraveVPNService::class.java)
+                .putExtra("host", host)
+                .putExtra("mode", selectedMode)
+
+            pendingNetwork?.let { intent.putExtra("network", it) }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+
+            getSharedPreferences("ui_state", MODE_PRIVATE)
+                .edit()
+                .putBoolean("is_client", true)
+                .apply()
+
+            lastTx = 0L
+            lastRx = 0L
+
+            val modeText = when (selectedMode) {
+                "local" -> "이 폰 보호 VPN (방화벽·광고차단·DNS)"
+                "tcp" -> "TCP 모드 (쇼핑/웹용)"
+                else -> "UDP 모드 (게임용)"
+            }
+            val descText = if (selectedMode == "local") modeText else "서버 $host | $modeText"
+            updateStatus("VPN 연결 중...", descText, Color.parseColor("#F57C00"))
+
+            uiHandler.postDelayed({
+                if (BraveVPNService.running) {
+                    syncStatusSummary()
+                } else if (BraveVPNService.lastError.isNotEmpty()) {
+                    updateStatus("VPN 연결 실패", BraveVPNService.lastError, Color.RED)
+                }
+                refresh()
+            }, 500)
+        } catch (t: Throwable) {
+            isConnecting = false
+            AppLog.e("ui", "startVpn 실패", t)
+            updateStatus("연결 오류", t.message ?: "VPN 시작 실패", Color.RED)
+            refresh()
+        }
+    }
+
+    private fun updateStatus(title: String, desc: String, color: Int) {
+        val icon = when {
+            title.contains("연결됨") || title.contains("실행 중") -> "●"
+            title.contains("중") -> "◐"
+            title.contains("실패") || title.contains("오류") || title.contains("거부") || title.contains("초과") -> "✕"
+            else -> "○"
+        }
+        statusTitle.text = "$icon $title"
+        statusTitle.setTextColor(color)
+        statusDesc.text = desc
+    }
+
+    private fun showQr() {
+        if (LocalHotspot.ssid.isEmpty()) {
+            qrView.visibility = View.GONE
+            return
+        }
+        val key = "${LocalHotspot.ssid}|${LocalHotspot.pass}|${LocalHotspot.sec}"
+        if (key != lastQr) {
+            try {
+                qrView.setImageBitmap(QrHelper.wifi(LocalHotspot.ssid, LocalHotspot.pass, LocalHotspot.sec))
+                lastQr = key
+            } catch (_: Throwable) {}
+        }
+        qrView.visibility = View.VISIBLE
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result: IntentResult? = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+
+        if (result != null) {
+            if (result.contents == null) {
+                updateStatus("스캔 취소", "QR 스캔이 취소되었습니다.", Color.GRAY)
+            } else {
+                handleWifiQr(result.contents)
+            }
+        } else if (requestCode == 103) {
+            firewallStatusTv?.text = FirewallManager.summaryText(this)
+            if (resultCode == Activity.RESULT_OK) {
+                reapplyFirewallIfActive()
+            }
+        } else if (requestCode == 102) {
+            if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                try {
+                    val text = contentResolver.openInputStream(data.data!!)
+                        ?.bufferedReader()
+                        ?.use { it.readText() } ?: ""
+                    if (text.isNotBlank()) {
+                        wgConfEt?.setText(text)
+                        NetUtil.saveWgConf(this, text)
+                        Toast.makeText(this, "client.conf 로드 (" + text.length + "자)", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (t: Throwable) {
+                    Toast.makeText(this, "읽기 실패: " + t.message, Toast.LENGTH_LONG).show()
+                }
+            }
+        } else if (requestCode == 101) {
+            if (resultCode == Activity.RESULT_OK) {
+                val f = java.io.File(filesDir, "wg.conf")
+                reallyStartWg(f.absolutePath)
+            } else {
+                updateStatus("권한 거부", "WireGuard VPN 권한 필요", Color.RED)
+            }
+        } else if (requestCode == 100) {
+            isConnecting = false
+            uiHandler.removeCallbacks(timeoutRunnable)
+            if (resultCode == Activity.RESULT_OK) {
+                startVpn(pendingHost)
+            } else {
+                updateStatus("권한 거부", "VPN 권한 승인이 필요합니다", Color.RED)
+                refresh()
+            }
+        } else {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    private fun reapplyFirewallIfActive() {
+        if (BraveVPNService.running) {
+            Toast.makeText(this, "방화벽 변경 → VPN 재적용 중...", Toast.LENGTH_SHORT).show()
+            val mode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
+            val host = if (mode == "local") "127.0.0.1" else hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+            stopClientSafely(silent = true)
+            uiHandler.postDelayed({
+                if (host.isNotEmpty()) {
+                    selectedMode = mode
+                    pendingNetwork = null
+                    requestVpnPermissionAndStart(host)
+                }
+            }, 800)
+        } else if (WireGuardService.running && FirewallManager.isApplyToWireGuard(this)) {
+            Toast.makeText(this, "방화벽 변경 → WireGuard 재적용 중...", Toast.LENGTH_SHORT).show()
+            stopWireGuard()
+            uiHandler.postDelayed({
+                val f = java.io.File(filesDir, "wg.conf")
+                if (f.exists()) reallyStartWg(f.absolutePath)
+            }, 900)
+        }
+    }
+
+    private fun runTest(host: String) {
+        if (host.isEmpty()) {
+            Toast.makeText(this, "IP를 입력하세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "테스트 중...", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val tcpResult = Socks5Test.tcp(this, host, ServerService.PORT)
+                val udpResult = Socks5Test.udp(this, host, ServerService.PORT)
+                val msg = "대상: $host\nTCP: $tcpResult\nUDP: $udpResult"
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        AlertDialog.Builder(this)
+                            .setTitle("결과")
+                            .setMessage(msg)
+                            .setPositiveButton("확인", null)
+                            .show()
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        AlertDialog.Builder(this)
+                            .setTitle("테스트 실패")
+                            .setMessage("예외 발생: ${e.message}")
+                            .setPositiveButton("확인", null)
+                            .show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun syncStatusSummary() {
+        if (isConnecting) return
+        val srvOn = ServerService.running
+        val vpnOn = BraveVPNService.running
+        val wgOn = WireGuardService.running
+        val activeMode = BraveVPNService.currentActiveMode
+
+        when {
+            srvOn && vpnOn && activeMode == "local" -> updateStatus(
+                "서버 + 이 폰 보호 실행 중",
+                "SSID: ${LocalHotspot.ssid} | PW: ${LocalHotspot.pass}\n이 폰 방화벽·광고차단·DNS 독립 활성",
+                Color.parseColor("#1565C0")
+            )
+            srvOn && vpnOn -> updateStatus(
+                "서버 + 클라이언트 VPN 실행 중",
+                "SSID: ${LocalHotspot.ssid} | 모드: ${activeMode.uppercase()}",
+                Color.parseColor("#1565C0")
+            )
+            srvOn -> updateStatus(
+                "서버 실행 중",
+                "SSID: ${LocalHotspot.ssid}\nPW: ${LocalHotspot.pass}",
+                Color.parseColor("#1565C0")
+            )
+            vpnOn && activeMode == "local" -> updateStatus(
+                "이 폰 보호 VPN 실행 중",
+                "서버 OFF 상태 · 토글 설정(방화벽·광고차단·DNS) 적용 중",
+                Color.parseColor("#1B5E20")
+            )
+            vpnOn -> updateStatus(
+                "클라이언트 연결됨",
+                "모드: ${activeMode.uppercase()}",
+                Color.parseColor("#2E7D32")
+            )
+            wgOn -> updateStatus(
+                "WireGuard 연결됨",
+                "S24+ 외부 IP 변경 적용됨",
+                Color.parseColor("#6A1B9A")
+            )
+        }
+    }
+
+    private fun refresh() {
+        val vpnOn = BraveVPNService.running
+        val wgOn = WireGuardService.running
+        val srvOn = ServerService.running
+        val activeMode = BraveVPNService.currentActiveMode
+
+        if (srvOn) {
+            btnServer.text = "서버 중지 (실행 중)"
+            btnServer.setBackgroundColor(Color.parseColor("#C62828"))
+        } else {
+            btnServer.text = "서버 시작 (데이터 폰 / S24+)"
+            btnServer.setBackgroundColor(Color.parseColor("#1565C0"))
+        }
+
+        btnWg?.isEnabled = !vpnOn && !wgOn
+        btnWgStop?.isEnabled = wgOn
+        btnClientUdp.isEnabled = !wgOn && !isConnecting
+        btnClientTcp.isEnabled = !wgOn && !isConnecting
+        btnDisconnect.isEnabled = vpnOn || isConnecting
+        btnLocalGuard.isEnabled = !wgOn && !isConnecting
+
+        if (wgOn) {
+            btnLocalGuard.text = "🛡️ 이 폰 보호 VPN (WireGuard 실행 중 불가)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#78909C"))
+        } else if (vpnOn && activeMode == "local") {
+            btnLocalGuard.text = "● 이 폰 보호 VPN 켜짐 (눌러서 끄기)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#1B5E20"))
+        } else if (vpnOn) {
+            btnLocalGuard.text = "🛡️ 이 폰 보호 VPN으로 전환 (서버 없이 사용)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#455A64"))
+        } else {
+            btnLocalGuard.text = "🛡️ 이 폰 보호 VPN 켜기 (서버 없이 사용)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#00695C"))
+        }
+
+        if (vpnOn) {
+            if (activeMode == "tcp") {
+                btnClientUdp.text = "🎮 UDP로 전환\n(게임용)"
+                btnClientUdp.setBackgroundColor(Color.parseColor("#546E7A"))
+                btnClientTcp.text = "● TCP 연결됨\n(쇼핑/웹)"
+                btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
+            } else if (activeMode == "local") {
+                btnClientUdp.text = "🎮 UDP 연결\n(게임용)"
+                btnClientUdp.setBackgroundColor(Color.parseColor("#2E7D32"))
+                btnClientTcp.text = "🛒 TCP 연결\n(롯데·H몰·웹용)"
+                btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
+            } else {
+                btnClientUdp.text = "● UDP 연결됨\n(게임)"
+                btnClientUdp.setBackgroundColor(Color.parseColor("#2E7D32"))
+                btnClientTcp.text = "🛒 TCP로 전환\n(롯데·H몰·웹)"
+                btnClientTcp.setBackgroundColor(Color.parseColor("#546E7A"))
+            }
+        } else {
+            btnClientUdp.text = "🎮 UDP 연결\n(게임용)"
+            btnClientUdp.setBackgroundColor(Color.parseColor("#2E7D32"))
+            btnClientTcp.text = "🛒 TCP 연결\n(롯데·H몰·웹용)"
+            btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
+        }
+
+        if (!isConnecting && BraveVPNService.lastError.isEmpty() && (srvOn || vpnOn || wgOn)) {
+            syncStatusSummary()
+        }
+
+        adblockStatusTv?.text = getAdGuardStatus()
+        dnsStatusTv?.text = getDnsStatus()
+        firewallStatusTv?.text = FirewallManager.summaryText(this)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        uiHandler.removeCallbacksAndMessages(null)
+    }
+
+    private fun fallbackToSystemVpnSettings() {
+        Toast.makeText(this, "시스템 VPN 설정 화면으로 이동합니다.", Toast.LENGTH_SHORT).show()
+        try {
+            startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+        } catch (_: Throwable) {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    private fun addFeatureToggleUI(root: LinearLayout, d: Float) {
+        val sectionLabel = TextView(this).apply {
+            text = "⚙️ VPN 기능 및 방화벽 (서버 ON/OFF 무관)"
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#4A148C"))
+            setPadding((4 * d).toInt(), (20 * d).toInt(), 0, (8 * d).toInt())
+        }
+        root.addView(sectionLabel)
+
+        btnLocalGuard = Button(this).apply {
+            text = "🛡️ 이 폰 보호 VPN 켜기 (서버 없이 사용)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setBackgroundColor(Color.parseColor("#00695C"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { toggleLocalGuard() }
+        }
+        root.addView(
+            btnLocalGuard,
+            LinearLayout.LayoutParams(-1, (50 * d).toInt()).apply {
+                setMargins(4, 0, 4, (10 * d).toInt())
+            }
+        )
+
+        // ★ 앱별 방화벽 카드
+        val fwCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.WHITE)
+        }
+        val fwTitle = TextView(this).apply {
+            text = "🛡️ 앱별 방화벽 (차단 / 허용)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#212121"))
+        }
+        val fwStatus = TextView(this).apply {
+            text = FirewallManager.summaryText(this@MainActivity)
+            textSize = 12f
+            setTextColor(Color.parseColor("#1565C0"))
+            setPadding(0, (4 * d).toInt(), 0, (8 * d).toInt())
+        }
+        firewallStatusTv = fwStatus
+        val btnFirewall = Button(this).apply {
+            text = "앱별 방화벽 설정 열기"
+            textSize = 13f
+            setBackgroundColor(Color.parseColor("#283593"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(this@MainActivity, FirewallActivity::class.java), 103)
+            }
+        }
+        fwCard.addView(fwTitle)
+        fwCard.addView(fwStatus)
+        fwCard.addView(btnFirewall, LinearLayout.LayoutParams(-1, (44 * d).toInt()))
+        root.addView(fwCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, 0, 4, (8 * d).toInt()) })
+
+        root.addView(buildToggleCard(d, "🛡️ DNS 보호 (DoH 1.1.1.1)",
+            "토글 ON 시 암호화 DoH DNS 사용, OFF 시 일반 시스템 DNS (서버 무관 즉시 적용)", FeatureFlags.DNS_ENABLED))
+        root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
+            "광고/추적 도메인 차단 (서버 ON/OFF 무관 무중단 즉시 적용)", FeatureFlags.ADBLOCK_ENABLED))
+
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.parseColor("#EEF2F7"))
+        }
+        val adblockStatus = TextView(this).apply {
+            text = getAdGuardStatus()
+            textSize = 12f
+            setTextColor(Color.parseColor("#1565C0"))
+            setTypeface(null, Typeface.BOLD)
+        }
+        val dnsStatus = TextView(this).apply {
+            text = getDnsStatus()
+            textSize = 11f
+            setTextColor(Color.parseColor("#666666"))
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+        adblockStatusTv = adblockStatus
+        dnsStatusTv = dnsStatus
+        statusCard.addView(adblockStatus)
+        statusCard.addView(dnsStatus)
+
+        val refreshBtn = Button(this).apply {
+            text = "🔄 상태 갱신"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                adblockStatus.text = getAdGuardStatus()
+                dnsStatus.text = getDnsStatus()
+                firewallStatusTv?.text = FirewallManager.summaryText(this@MainActivity)
+            }
+        }
+        statusCard.addView(refreshBtn, LinearLayout.LayoutParams(-1, (40 * d).toInt())
+            .apply { setMargins(0, (8 * d).toInt(), 0, 0) })
+        root.addView(statusCard, LinearLayout.LayoutParams(-1, -2)
+            .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
+
+        val hint = TextView(this).apply {
+            text = "✅ 서버 실행 여부와 관계없이 동작합니다\n" +
+                   "  · 이 폰 보호 VPN: 서버 없이 방화벽·광고차단·DoH DNS 독립 적용\n" +
+                   "  · 광고 차단 / DNS 보호: 토글 변경 시 연결 끊김 없이 즉시 전환\n" +
+                   "  · 방화벽 규칙: 활성 VPN 또는 WireGuard에 자동 재적용"
+            textSize = 10f
+            setTextColor(Color.parseColor("#2E7D32"))
+            setPadding(4, (8 * d).toInt(), 4, 0)
+            setLineSpacing(0f, 1.3f)
+        }
+        root.addView(hint)
+    }
+
+    private fun buildToggleCard(d: Float, title: String, desc: String, key: String): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.WHITE)
+        }
+        val sw = Switch(this).apply {
+            text = title
+            textSize = 14f
+            isChecked = FeatureFlags.isEnabled(context, key)
+            setOnCheckedChangeListener { _, isChecked ->
+                FeatureFlags.setEnabled(context, key, isChecked)
+                applyFeatureChange(key, isChecked)
+            }
+        }
+        val descTv = TextView(this).apply {
+            text = desc
+            textSize = 11f
+            setTextColor(Color.parseColor("#888888"))
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+        card.addView(sw)
+        card.addView(descTv)
+        return card
+    }
+
+    private fun getAdGuardStatus(): String {
+        if (!FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) return "🚫 광고 차단: OFF"
+        val blocked = AdBlockFilterManager.size()
+        val allowed = AdBlockFilterManager.whitelistSize()
+        return if (blocked == 0) "🚫 광고 차단: 필터 로딩 대기 중..."
+        else "🚫 광고 차단: 필터 ${blocked}개 / 게임 허용 ${allowed}개"
+    }
+
+    private fun getDnsStatus(): String {
+        return if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED))
+            "🛡️ DNS 보호: ON (DoH 1.1.1.1 암호화)" else "🛡️ DNS 보호: OFF (일반 시스템 DNS)"
+    }
+
+    private fun applyFeatureChange(key: String, enabled: Boolean) {
+        when (key) {
+            FeatureFlags.ADBLOCK_ENABLED -> {
+                if (enabled && AdBlockFilterManager.size() == 0) {
+                    thread(isDaemon = true) { AdBlockFilterManager.load(applicationContext) }
+                }
+                if (BraveVPNService.running) {
+                    try {
+                        startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
+                    } catch (_: Throwable) {}
+                }
+                adblockStatusTv?.text = getAdGuardStatus()
+                Toast.makeText(
+                    this,
+                    "광고 차단 ${if (enabled) "ON" else "OFF"} (끊김 없이 즉시 적용됨)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            FeatureFlags.DNS_ENABLED -> {
+                ServerService.serverInstance?.clearDnsCache()
+                BraveVPNService.localSocksInstance?.clearDnsCache()
+                if (BraveVPNService.running) {
+                    try {
+                        startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
+                    } catch (_: Throwable) {}
+                }
+                dnsStatusTv?.text = getDnsStatus()
+                Toast.makeText(
+                    this,
+                    "DNS 보호 ${if (enabled) "ON (DoH)" else "OFF (일반 DNS)"} 즉시 적용됨",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+}
+EOF_MYINTERNET_FILE_13
+echo "Updated: app/src/main/java/com/myinternet/share/MainActivity.kt"
+
+echo "All 14 Android files updated successfully!"
+echo "Run ./gradlew assembleRelease (or assembleDebug) to build."

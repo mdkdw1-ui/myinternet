@@ -8,9 +8,10 @@ import java.net.*
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
 import kotlin.concurrent.thread
 
-class Socks5Server(private val port: Int) {
+class Socks5Server(private val port: Int, private val bindHost: String? = null) {
     private data class DnsEntry(val addrs: List<InetAddress>, val expiresAt: Long)
 
     private var server: ServerSocket? = null
@@ -19,6 +20,8 @@ class Socks5Server(private val port: Int) {
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
     @Volatile private var running = false
+    @Volatile var boundPort: Int = port
+        private set
     val activeConnections = AtomicInteger(0)
 
     private val dnsCache = object : LinkedHashMap<String, DnsEntry>(200, 0.75f, true) {
@@ -27,16 +30,24 @@ class Socks5Server(private val port: Int) {
         }
     }
 
+    fun clearDnsCache() {
+        synchronized(dnsCache) {
+            dnsCache.clear()
+        }
+    }
+
     fun start() {
         running = true
         val ss = ServerSocket()
         ss.reuseAddress = true
-        ss.bind(InetSocketAddress(port))
+        val addr = if (bindHost.isNullOrBlank()) InetSocketAddress(port) else InetSocketAddress(bindHost, port)
+        ss.bind(addr)
         server = ss
-        AppLog.i("srv", "SOCKS5 서버 시작 :$port")
+        boundPort = ss.localPort
+        AppLog.i("srv", "SOCKS5 서버 시작 ${bindHost ?: "*"}:$boundPort")
         try {
             if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
-                AdBlockFilterManager.load(App.instance)
+                thread(isDaemon = true) { AdBlockFilterManager.load(App.instance) }
             }
         } catch (_: Throwable) {}
         pool.execute {
@@ -129,18 +140,77 @@ class Socks5Server(private val port: Int) {
         o.flush()
     }
 
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.isEmpty()) return false
+        if (host.contains(':')) return true
+        val parts = host.split('.')
+        return parts.size == 4 && parts.all { p ->
+            p.isNotEmpty() && p.length <= 3 && p.all { it in '0'..'9' } && (p.toIntOrNull() ?: 256) <= 255
+        }
+    }
+
+    private fun resolveViaDoh(host: String): List<InetAddress> {
+        var conn: HttpsURLConnection? = null
+        return try {
+            val q = URLEncoder.encode(host, "UTF-8")
+            val url = URL("https://1.1.1.1/dns-query?name=$q&type=A")
+            val c = (url.openConnection() as HttpsURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/dns-json")
+                connectTimeout = 1500
+                readTimeout = 1500
+                useCaches = false
+            }
+            conn = c
+            if (c.responseCode != 200) return emptyList()
+            val body = c.inputStream.bufferedReader().use { it.readText() }
+            val json = org.json.JSONObject(body)
+            val answers = json.optJSONArray("Answer") ?: return emptyList()
+            val out = ArrayList<InetAddress>()
+            for (idx in 0 until answers.length()) {
+                val obj = answers.optJSONObject(idx) ?: continue
+                if (obj.optInt("type", -1) != 1) continue
+                val ip = obj.optString("data", "").trim()
+                if (ip.isNotEmpty() && isIpLiteral(ip)) {
+                    try {
+                        out.add(InetAddress.getByName(ip))
+                    } catch (_: Exception) {}
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
     private fun resolve(host: String): List<InetAddress> {
+        if (isIpLiteral(host)) {
+            return listOf(InetAddress.getByName(host))
+        }
+        val useDoh = try {
+            FeatureFlags.isEnabled(App.instance, FeatureFlags.DNS_ENABLED)
+        } catch (_: Throwable) {
+            false
+        }
+        val cacheKey = "${if (useDoh) "doh" else "sys"}:$host"
         val now = System.currentTimeMillis()
         synchronized(dnsCache) {
-            val cached = dnsCache[host]
+            val cached = dnsCache[cacheKey]
             if (cached != null && cached.expiresAt > now) {
                 return cached.addrs
             }
         }
-        val list = InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
+        val dohAddrs = if (useDoh) resolveViaDoh(host) else emptyList()
+        val list = if (dohAddrs.isNotEmpty()) {
+            dohAddrs
+        } else {
+            InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
         if (list.isNotEmpty()) {
             synchronized(dnsCache) {
-                dnsCache[host] = DnsEntry(list, now + 300_000L)
+                dnsCache[cacheKey] = DnsEntry(list, now + 300_000L)
             }
         }
         return list
@@ -280,6 +350,14 @@ class Socks5Server(private val port: Int) {
                                 if (idx + l + 2 > end) continue
                                 val h = String(buf, idx, l)
                                 idx += l
+                                try {
+                                    if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
+                                        if (AdBlockFilterManager.isBlocked(h)) {
+                                            AppLog.i("srv", "광고 UDP 차단: $h")
+                                            continue
+                                        }
+                                    }
+                                } catch (_: Throwable) {}
                                 try { resolve(h).first() } catch (_: Exception) { continue }
                             }
                             else -> continue

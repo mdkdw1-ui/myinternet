@@ -16,6 +16,8 @@ import kotlin.concurrent.thread
 
 class BraveVPNService : VpnService() {
     private var pfd: ParcelFileDescriptor? = null
+    private var localSocks: Socks5Server? = null
+    private var tunBridge: TunFirewallBridge? = null
     private var started = false
     private var statsThread: Thread? = null
     private val PREFS_NAME = "vpn_prefs"
@@ -31,25 +33,37 @@ class BraveVPNService : VpnService() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == "update_notif") {
+            if (running) {
+                promoteForeground(currentActiveMode.ifEmpty { "udp" })
+            }
+            return START_STICKY
+        }
+
         lastError = ""
-        promoteForeground()
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        var host = intent?.getStringExtra("host")
         val mode = intent?.getStringExtra("mode") ?: prefs.getString(KEY_MODE, "udp") ?: "udp"
+        promoteForeground(mode)
 
-        if (host.isNullOrBlank()) host = prefs.getString(KEY_HOST, null)
-        if (host.isNullOrBlank()) {
-            host = detectGatewayHost()
+        var host = intent?.getStringExtra("host")
+        if (mode == "local") {
+            host = "127.0.0.1"
+            prefs.edit().putString(KEY_MODE, "local").apply()
+        } else {
+            if (host.isNullOrBlank()) host = prefs.getString(KEY_HOST, null)
             if (host.isNullOrBlank()) {
-                lastError = "서버 호스트 IP를 찾을 수 없습니다."
-                stopTunnel()
-                if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
+                host = detectGatewayHost()
+                if (host.isNullOrBlank()) {
+                    lastError = "서버 호스트 IP를 찾을 수 없습니다."
+                    stopTunnel()
+                    if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
             }
+            prefs.edit().putString(KEY_HOST, host).putString(KEY_MODE, mode).apply()
         }
-        prefs.edit().putString(KEY_HOST, host).putString(KEY_MODE, mode).apply()
 
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) {
             thread(isDaemon = true) { AdBlockFilterManager.load(this) }
@@ -59,18 +73,19 @@ class BraveVPNService : VpnService() {
         return START_STICKY
     }
 
-    private fun promoteForeground() {
+    private fun promoteForeground(mode: String = currentActiveMode) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel("vpn", "VPN 상태", NotificationManager.IMPORTANCE_LOW)
         )
         val flags = StringBuilder()
-        if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS ")
+        if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS(DoH) ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
 
+        val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
         val n = Notification.Builder(this, "vpn")
-            .setContentTitle("MyInternet VPN")
+            .setContentTitle(title)
             .setContentText("활성: ${flags.toString().trim().ifEmpty { "기본" }}")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
@@ -107,13 +122,18 @@ class BraveVPNService : VpnService() {
             Class.forName("hev.htproxy.TProxyService")
 
             val builder = Builder()
-                .setSession("MyInternet")
+                .setSession(if (mode == "local") "MyInternet-Guard" else "MyInternet")
                 .setMtu(1280)
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
 
-            // ★ 앱별 방화벽 규칙 적용 (허용/차단 모드)
-            FirewallManager.applyToVpnBuilder(this, builder)
+            if (mode == "local") {
+                // 단독 보호 모드에서는 본 앱만 제외하여 내장 SOCKS5/서버가 실제 망으로 나가도록 유지
+                builder.addDisallowedApplication(packageName)
+            } else {
+                // 핫스팟 클라이언트 모드에서는 VpnService.Builder로 앱별 차단/허용 적용
+                FirewallManager.applyToVpnBuilder(this, builder)
+            }
 
             // 사설 IP(10/172.16-31/192.168) 제외한 공인 IP만 VPN 라우팅
             for (i in 1..223) {
@@ -141,12 +161,32 @@ class BraveVPNService : VpnService() {
             }
             pfd = fd
 
+            var targetHost = host
+            var targetPort = ServerService.PORT
+            if (mode == "local") {
+                val ls = Socks5Server(0, "127.0.0.1")
+                ls.start()
+                localSocks = ls
+                localSocksInstance = ls
+                targetHost = "127.0.0.1"
+                targetPort = ls.boundPort
+            }
+
+            val hevTunFd = if (mode == "local" && FirewallManager.isEnabled(this)) {
+                val bridge = TunFirewallBridge(applicationContext, fd)
+                bridge.start()
+                tunBridge = bridge
+                bridge.hevFd
+            } else {
+                fd.fd
+            }
+
             val logFile = File(filesDir, "hev.log")
             val cfg = File(filesDir, "hev.yml")
             val udpMode = if (mode == "tcp") "tcp" else "udp"
-            val dnsLine = if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED))
-                "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 10000"
-            else "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 0"
+
+            // mapdns는 항상 유지해야 광고 차단(ATYP=3 도메인 전달)과 DNS 토글이 즉시 전환됨
+            val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 10000"
 
             cfg.writeText(
                 """
@@ -154,8 +194,8 @@ class BraveVPNService : VpnService() {
                   mtu: 1280
                   ipv4: 198.18.0.1
                 socks5:
-                  address: $host
-                  port: ${ServerService.PORT}
+                  address: $targetHost
+                  port: $targetPort
                   udp: '$udpMode'
                   pipeline: true
                 mapdns:
@@ -168,7 +208,7 @@ class BraveVPNService : VpnService() {
             )
 
             val ok = synchronized(jniLock) {
-                TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)
+                TProxyService.TProxyStartService(cfg.absolutePath, hevTunFd)
             }
             if (!ok) {
                 lastError = "hev 터널 시작 실패"
@@ -181,7 +221,7 @@ class BraveVPNService : VpnService() {
             running = true
             currentActiveMode = mode
             lastError = ""
-            AppLog.i("vpn", "터널 시작: host=$host mode=$mode fw=${FirewallManager.summaryText(this)}")
+            AppLog.i("vpn", "터널 시작: host=$targetHost:$targetPort mode=$mode fw=${FirewallManager.summaryText(this)}")
             startStats()
         } catch (t: Throwable) {
             lastError = t.message ?: t.javaClass.simpleName
@@ -214,10 +254,15 @@ class BraveVPNService : VpnService() {
             synchronized(jniLock) {
                 try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
             }
-            try { Thread.sleep(250) } catch (_: Exception) {}
+            try { Thread.sleep(200) } catch (_: Exception) {}
         }
+        try { tunBridge?.stop() } catch (_: Throwable) {}
+        tunBridge = null
         try { pfd?.close() } catch (_: Exception) {}
         pfd = null
+        try { localSocks?.stop() } catch (_: Throwable) {}
+        localSocks = null
+        localSocksInstance = null
     }
 
     override fun onRevoke() {
@@ -235,6 +280,7 @@ class BraveVPNService : VpnService() {
         @Volatile var running = false
         @Volatile var currentActiveMode = ""
         @Volatile var lastError = ""
+        @Volatile var localSocksInstance: Socks5Server? = null
 
         fun getStatsSafe(): LongArray? {
             if (!running) return null

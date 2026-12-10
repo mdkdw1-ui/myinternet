@@ -32,9 +32,12 @@ class MainActivity : Activity() {
     private lateinit var btnDisconnect: Button
     private lateinit var btnScan: Button
     private lateinit var btnExitApp: Button
+    private lateinit var btnLocalGuard: Button
     private lateinit var qrView: ImageView
     private lateinit var statsText: TextView
     private var firewallStatusTv: TextView? = null
+    private var adblockStatusTv: TextView? = null
+    private var dnsStatusTv: TextView? = null
 
     private var lastQr = ""
     private var isConnecting = false
@@ -485,8 +488,9 @@ class MainActivity : Activity() {
                                 return String.format("%.1fMB", b / (1024.0 * 1024.0))
                             }
 
+                            val srvSuffix = if (ServerService.running) " | 서버 세션: ${ServerService.activeClientCount}개" else ""
                             statsText.text =
-                                "▼ ${formatBytes(dRx)}/s ▲ ${formatBytes(dTx)}/s | 누적: ${formatBytes(tx + rx)}"
+                                "▼ ${formatBytes(dRx)}/s ▲ ${formatBytes(dTx)}/s | 누적: ${formatBytes(tx + rx)}$srvSuffix"
 
                             lastTx = tx
                             lastRx = rx
@@ -511,6 +515,30 @@ class MainActivity : Activity() {
                 uiHandler.postDelayed(this, 1000)
             }
         }, 1000)
+    }
+
+    private fun toggleLocalGuard() {
+        if (WireGuardService.running) {
+            Toast.makeText(this, "WireGuard가 실행 중입니다. 먼저 끄세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (BraveVPNService.running) {
+            if (BraveVPNService.currentActiveMode == "local") {
+                stopClientSafely()
+                return
+            }
+            updateStatus("모드 전환 중...", "이 폰 보호 VPN으로 전환하는 중", Color.parseColor("#F57C00"))
+            stopClientSafely(silent = true)
+            uiHandler.postDelayed({
+                selectedMode = "local"
+                pendingNetwork = null
+                requestVpnPermissionAndStart("127.0.0.1")
+            }, 700)
+            return
+        }
+        selectedMode = "local"
+        pendingNetwork = null
+        requestVpnPermissionAndStart("127.0.0.1")
     }
 
     private fun connectClientMode(mode: String) {
@@ -605,7 +633,11 @@ class MainActivity : Activity() {
             LocalHotspot.stop()
             stopService(Intent(this, ServerService::class.java))
             qrView.visibility = View.GONE
-            updateStatus("대기 중", "서버 중지됨", Color.parseColor("#333333"))
+            if (BraveVPNService.running) {
+                syncStatusSummary()
+            } else {
+                updateStatus("대기 중", "서버 중지됨", Color.parseColor("#333333"))
+            }
         } else {
             updateStatus("서버 시작 중...", "핫스팟 활성화 중", Color.parseColor("#F57C00"))
             LocalHotspot.start(
@@ -616,7 +648,11 @@ class MainActivity : Activity() {
                         if (ServerService.running) {
                             stopService(Intent(this, ServerService::class.java))
                         }
-                        updateStatus("대기 중", "핫스팟이 종료되어 서버를 중지했습니다.", Color.parseColor("#666666"))
+                        if (BraveVPNService.running) {
+                            syncStatusSummary()
+                        } else {
+                            updateStatus("대기 중", "핫스팟이 종료되어 서버를 중지했습니다.", Color.parseColor("#666666"))
+                        }
                         refresh()
                     }
                 }
@@ -629,11 +665,7 @@ class MainActivity : Activity() {
                         } else {
                             startService(srvIntent)
                         }
-                        updateStatus(
-                            "서버 실행 중",
-                            "SSID: ${LocalHotspot.ssid}\nPW: ${LocalHotspot.pass}",
-                            Color.parseColor("#1565C0")
-                        )
+                        syncStatusSummary()
                         showQr()
                     } catch (t: Throwable) {
                         updateStatus("오류", t.message ?: "실패", Color.RED)
@@ -754,7 +786,11 @@ class MainActivity : Activity() {
             lastRx = 0L
 
             if (!silent) {
-                updateStatus("대기 중", "VPN 연결이 완전히 해제되었습니다.", Color.parseColor("#455A64"))
+                if (ServerService.running) {
+                    syncStatusSummary()
+                } else {
+                    updateStatus("대기 중", "VPN 연결이 완전히 해제되었습니다.", Color.parseColor("#455A64"))
+                }
                 Toast.makeText(this, "연결 해제 완료", Toast.LENGTH_SHORT).show()
             }
 
@@ -768,9 +804,10 @@ class MainActivity : Activity() {
         if (isConnecting) return
         isConnecting = true
 
+        val label = if (selectedMode == "local") "이 폰 보호 VPN" else "${selectedMode.uppercase()} 모드"
         updateStatus(
             "연결 준비 중...",
-            "${selectedMode.uppercase()} 모드로 연결 시도",
+            "$label 로 연결 시도",
             Color.parseColor("#F57C00")
         )
         refresh()
@@ -813,12 +850,17 @@ class MainActivity : Activity() {
             lastTx = 0L
             lastRx = 0L
 
-            val modeText = if (selectedMode == "tcp") "TCP 모드 (쇼핑/웹용)" else "UDP 모드 (게임용)"
-            updateStatus("클라이언트 연결 중...", "서버 $host | $modeText", Color.parseColor("#F57C00"))
+            val modeText = when (selectedMode) {
+                "local" -> "이 폰 보호 VPN (방화벽·광고차단·DNS)"
+                "tcp" -> "TCP 모드 (쇼핑/웹용)"
+                else -> "UDP 모드 (게임용)"
+            }
+            val descText = if (selectedMode == "local") modeText else "서버 $host | $modeText"
+            updateStatus("VPN 연결 중...", descText, Color.parseColor("#F57C00"))
 
             uiHandler.postDelayed({
                 if (BraveVPNService.running) {
-                    updateStatus("클라이언트 연결됨", "서버 $host | $modeText", Color.parseColor("#2E7D32"))
+                    syncStatusSummary()
                 } else if (BraveVPNService.lastError.isNotEmpty()) {
                     updateStatus("VPN 연결 실패", BraveVPNService.lastError, Color.RED)
                 }
@@ -912,9 +954,9 @@ class MainActivity : Activity() {
 
     private fun reapplyFirewallIfActive() {
         if (BraveVPNService.running) {
-            Toast.makeText(this, "방화벽 변경 → VPN 재연결 중...", Toast.LENGTH_SHORT).show()
-            val host = hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+            Toast.makeText(this, "방화벽 변경 → VPN 재적용 중...", Toast.LENGTH_SHORT).show()
             val mode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
+            val host = if (mode == "local") "127.0.0.1" else hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
             stopClientSafely(silent = true)
             uiHandler.postDelayed({
                 if (host.isNotEmpty()) {
@@ -967,6 +1009,47 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    private fun syncStatusSummary() {
+        if (isConnecting) return
+        val srvOn = ServerService.running
+        val vpnOn = BraveVPNService.running
+        val wgOn = WireGuardService.running
+        val activeMode = BraveVPNService.currentActiveMode
+
+        when {
+            srvOn && vpnOn && activeMode == "local" -> updateStatus(
+                "서버 + 이 폰 보호 실행 중",
+                "SSID: ${LocalHotspot.ssid} | PW: ${LocalHotspot.pass}\n이 폰 방화벽·광고차단·DNS 독립 활성",
+                Color.parseColor("#1565C0")
+            )
+            srvOn && vpnOn -> updateStatus(
+                "서버 + 클라이언트 VPN 실행 중",
+                "SSID: ${LocalHotspot.ssid} | 모드: ${activeMode.uppercase()}",
+                Color.parseColor("#1565C0")
+            )
+            srvOn -> updateStatus(
+                "서버 실행 중",
+                "SSID: ${LocalHotspot.ssid}\nPW: ${LocalHotspot.pass}",
+                Color.parseColor("#1565C0")
+            )
+            vpnOn && activeMode == "local" -> updateStatus(
+                "이 폰 보호 VPN 실행 중",
+                "서버 OFF 상태 · 토글 설정(방화벽·광고차단·DNS) 적용 중",
+                Color.parseColor("#1B5E20")
+            )
+            vpnOn -> updateStatus(
+                "클라이언트 연결됨",
+                "모드: ${activeMode.uppercase()}",
+                Color.parseColor("#2E7D32")
+            )
+            wgOn -> updateStatus(
+                "WireGuard 연결됨",
+                "S24+ 외부 IP 변경 적용됨",
+                Color.parseColor("#6A1B9A")
+            )
+        }
+    }
+
     private fun refresh() {
         val vpnOn = BraveVPNService.running
         val wgOn = WireGuardService.running
@@ -986,12 +1069,32 @@ class MainActivity : Activity() {
         btnClientUdp.isEnabled = !wgOn && !isConnecting
         btnClientTcp.isEnabled = !wgOn && !isConnecting
         btnDisconnect.isEnabled = vpnOn || isConnecting
+        btnLocalGuard.isEnabled = !wgOn && !isConnecting
+
+        if (wgOn) {
+            btnLocalGuard.text = "🛡️ 이 폰 보호 VPN (WireGuard 실행 중 불가)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#78909C"))
+        } else if (vpnOn && activeMode == "local") {
+            btnLocalGuard.text = "● 이 폰 보호 VPN 켜짐 (눌러서 끄기)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#1B5E20"))
+        } else if (vpnOn) {
+            btnLocalGuard.text = "🛡️ 이 폰 보호 VPN으로 전환 (서버 없이 사용)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#455A64"))
+        } else {
+            btnLocalGuard.text = "🛡️ 이 폰 보호 VPN 켜기 (서버 없이 사용)"
+            btnLocalGuard.setBackgroundColor(Color.parseColor("#00695C"))
+        }
 
         if (vpnOn) {
             if (activeMode == "tcp") {
                 btnClientUdp.text = "🎮 UDP로 전환\n(게임용)"
                 btnClientUdp.setBackgroundColor(Color.parseColor("#546E7A"))
                 btnClientTcp.text = "● TCP 연결됨\n(쇼핑/웹)"
+                btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
+            } else if (activeMode == "local") {
+                btnClientUdp.text = "🎮 UDP 연결\n(게임용)"
+                btnClientUdp.setBackgroundColor(Color.parseColor("#2E7D32"))
+                btnClientTcp.text = "🛒 TCP 연결\n(롯데·H몰·웹용)"
                 btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
             } else {
                 btnClientUdp.text = "● UDP 연결됨\n(게임)"
@@ -1005,6 +1108,14 @@ class MainActivity : Activity() {
             btnClientTcp.text = "🛒 TCP 연결\n(롯데·H몰·웹용)"
             btnClientTcp.setBackgroundColor(Color.parseColor("#00838F"))
         }
+
+        if (!isConnecting && BraveVPNService.lastError.isEmpty() && (srvOn || vpnOn || wgOn)) {
+            syncStatusSummary()
+        }
+
+        adblockStatusTv?.text = getAdGuardStatus()
+        dnsStatusTv?.text = getDnsStatus()
+        firewallStatusTv?.text = FirewallManager.summaryText(this)
     }
 
     override fun onDestroy() {
@@ -1023,13 +1134,28 @@ class MainActivity : Activity() {
 
     private fun addFeatureToggleUI(root: LinearLayout, d: Float) {
         val sectionLabel = TextView(this).apply {
-            text = "⚙️ VPN 기능 및 방화벽"
+            text = "⚙️ VPN 기능 및 방화벽 (서버 ON/OFF 무관)"
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#4A148C"))
             setPadding((4 * d).toInt(), (20 * d).toInt(), 0, (8 * d).toInt())
         }
         root.addView(sectionLabel)
+
+        btnLocalGuard = Button(this).apply {
+            text = "🛡️ 이 폰 보호 VPN 켜기 (서버 없이 사용)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setBackgroundColor(Color.parseColor("#00695C"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { toggleLocalGuard() }
+        }
+        root.addView(
+            btnLocalGuard,
+            LinearLayout.LayoutParams(-1, (50 * d).toInt()).apply {
+                setMargins(4, 0, 4, (10 * d).toInt())
+            }
+        )
 
         // ★ 앱별 방화벽 카드
         val fwCard = LinearLayout(this).apply {
@@ -1065,10 +1191,10 @@ class MainActivity : Activity() {
         fwCard.addView(btnFirewall, LinearLayout.LayoutParams(-1, (44 * d).toInt()))
         root.addView(fwCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, 0, 4, (8 * d).toInt()) })
 
-        root.addView(buildToggleCard(d, "🛡️ DNS 보호",
-            "hev mapdns를 통한 안전한 DNS (자동 적용)", FeatureFlags.DNS_ENABLED))
+        root.addView(buildToggleCard(d, "🛡️ DNS 보호 (DoH 1.1.1.1)",
+            "토글 ON 시 암호화 DoH DNS 사용, OFF 시 일반 시스템 DNS (서버 무관 즉시 적용)", FeatureFlags.DNS_ENABLED))
         root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
-            "광고/추적 도메인 차단 (무중단 즉시 적용)", FeatureFlags.ADBLOCK_ENABLED))
+            "광고/추적 도메인 차단 (서버 ON/OFF 무관 무중단 즉시 적용)", FeatureFlags.ADBLOCK_ENABLED))
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1087,6 +1213,8 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#666666"))
             setPadding(0, (4 * d).toInt(), 0, 0)
         }
+        adblockStatusTv = adblockStatus
+        dnsStatusTv = dnsStatus
         statusCard.addView(adblockStatus)
         statusCard.addView(dnsStatus)
 
@@ -1107,9 +1235,10 @@ class MainActivity : Activity() {
             .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
         val hint = TextView(this).apply {
-            text = "✅ 변경 시 자동 적용됩니다\n" +
-                   "  · 광고 차단: 서버 끊김 없이 즉시 반영\n" +
-                   "  · DNS / 방화벽: 활성 VPN 자동 재적용 (약 1초)"
+            text = "✅ 서버 실행 여부와 관계없이 동작합니다\n" +
+                   "  · 이 폰 보호 VPN: 서버 없이 방화벽·광고차단·DoH DNS 독립 적용\n" +
+                   "  · 광고 차단 / DNS 보호: 토글 변경 시 연결 끊김 없이 즉시 전환\n" +
+                   "  · 방화벽 규칙: 활성 VPN 또는 WireGuard에 자동 재적용"
             textSize = 10f
             setTextColor(Color.parseColor("#2E7D32"))
             setPadding(4, (8 * d).toInt(), 4, 0)
@@ -1154,7 +1283,7 @@ class MainActivity : Activity() {
 
     private fun getDnsStatus(): String {
         return if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED))
-            "🛡️ DNS: 198.18.0.2 (활성)" else "🛡️ DNS: 비활성"
+            "🛡️ DNS 보호: ON (DoH 1.1.1.1 암호화)" else "🛡️ DNS 보호: OFF (일반 시스템 DNS)"
     }
 
     private fun applyFeatureChange(key: String, enabled: Boolean) {
@@ -1163,28 +1292,32 @@ class MainActivity : Activity() {
                 if (enabled && AdBlockFilterManager.size() == 0) {
                     thread(isDaemon = true) { AdBlockFilterManager.load(applicationContext) }
                 }
+                if (BraveVPNService.running) {
+                    try {
+                        startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
+                    } catch (_: Throwable) {}
+                }
+                adblockStatusTv?.text = getAdGuardStatus()
                 Toast.makeText(
                     this,
-                    "광고 차단 ${if (enabled) "ON" else "OFF"} (서버 끊김 없이 즉시 적용됨)",
+                    "광고 차단 ${if (enabled) "ON" else "OFF"} (끊김 없이 즉시 적용됨)",
                     Toast.LENGTH_SHORT
                 ).show()
             }
             FeatureFlags.DNS_ENABLED -> {
+                ServerService.serverInstance?.clearDnsCache()
+                BraveVPNService.localSocksInstance?.clearDnsCache()
                 if (BraveVPNService.running) {
-                    Toast.makeText(this, "DNS ${if (enabled) "ON" else "OFF"} → VPN 재연결 중...", Toast.LENGTH_SHORT).show()
-                    val host = hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
-                    val mode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
-                    stopClientSafely(silent = true)
-                    uiHandler.postDelayed({
-                        if (host.isNotEmpty()) {
-                            selectedMode = mode
-                            pendingNetwork = null
-                            requestVpnPermissionAndStart(host)
-                        }
-                    }, 800)
-                } else {
-                    Toast.makeText(this, "DNS ${if (enabled) "ON" else "OFF"} → 다음 VPN 연결 시 적용", Toast.LENGTH_SHORT).show()
+                    try {
+                        startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
+                    } catch (_: Throwable) {}
                 }
+                dnsStatusTv?.text = getDnsStatus()
+                Toast.makeText(
+                    this,
+                    "DNS 보호 ${if (enabled) "ON (DoH)" else "OFF (일반 DNS)"} 즉시 적용됨",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }

@@ -12,6 +12,9 @@ object FirewallManager {
     private const val KEY_ALLOWED = "allowed_apps"
     private const val KEY_APPLY_WG = "apply_wg"
 
+    @Volatile var version: Long = 0L
+        private set
+
     enum class Mode {
         BLACKLIST, // 기본 허용, 선택한 앱만 차단
         WHITELIST  // 기본 차단, 선택한 앱만 허용
@@ -23,6 +26,7 @@ object FirewallManager {
     fun setEnabled(ctx: Context, enabled: Boolean) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_ENABLED, enabled).apply()
+        version++
     }
 
     fun isApplyToWireGuard(ctx: Context): Boolean =
@@ -42,6 +46,7 @@ object FirewallManager {
     fun setMode(ctx: Context, mode: Mode) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_MODE, mode.name).apply()
+        version++
     }
 
     fun getBlockedApps(ctx: Context): Set<String> {
@@ -67,6 +72,7 @@ object FirewallManager {
         val updated = HashSet(prefs.getStringSet(key, emptySet()) ?: emptySet())
         if (selected) updated.add(packageName) else updated.remove(packageName)
         prefs.edit().putStringSet(key, updated).apply()
+        version++
     }
 
     fun setAppsSelected(ctx: Context, packages: Collection<String>, selected: Boolean) {
@@ -79,12 +85,14 @@ object FirewallManager {
             if (selected) updated.add(pkg) else updated.remove(pkg)
         }
         prefs.edit().putStringSet(key, updated).apply()
+        version++
     }
 
     fun clearCurrentModeApps(ctx: Context) {
         val key = if (getMode(ctx) == Mode.BLACKLIST) KEY_BLOCKED else KEY_ALLOWED
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putStringSet(key, emptySet()).apply()
+        version++
     }
 
     fun isAppBlocked(ctx: Context, packageName: String): Boolean {
@@ -93,6 +101,27 @@ object FirewallManager {
         return when (getMode(ctx)) {
             Mode.BLACKLIST -> getBlockedApps(ctx).contains(packageName)
             Mode.WHITELIST -> !getAllowedApps(ctx).contains(packageName)
+        }
+    }
+
+    fun isUidBlocked(ctx: Context, uid: Int): Boolean {
+        if (!isEnabled(ctx)) return false
+        if (uid <= 0 || uid == android.os.Process.myUid()) return false
+        val pkgs = try {
+            ctx.packageManager.getPackagesForUid(uid)
+        } catch (_: Throwable) {
+            null
+        }
+        if (pkgs.isNullOrEmpty()) return false
+        return when (getMode(ctx)) {
+            Mode.BLACKLIST -> {
+                val blocked = getBlockedApps(ctx)
+                pkgs.any { blocked.contains(it) }
+            }
+            Mode.WHITELIST -> {
+                val allowed = getAllowedApps(ctx)
+                pkgs.none { allowed.contains(it) }
+            }
         }
     }
 
