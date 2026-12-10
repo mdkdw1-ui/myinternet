@@ -15,8 +15,10 @@ import android.widget.Toast
 class LogActivity : Activity() {
     private lateinit var tv: TextView
     private lateinit var scroll: ScrollView
+    private lateinit var modeBtn: Button
     private var text = ""
     @Volatile private var isLoading = false
+    @Volatile private var showRawLogcat = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -26,11 +28,15 @@ class LogActivity : Activity() {
             setPadding(pad, pad, pad, pad)
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun btn(t: String, f: () -> Unit) {
-            row.addView(
-                Button(this).apply { this.text = t; setOnClickListener { f() } },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
+        fun btn(t: String, f: () -> Unit): Button {
+            val b = Button(this).apply {
+                this.text = t
+                textSize = 11f
+                setPadding(4, 8, 4, 8)
+                setOnClickListener { f() }
+            }
+            row.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            return b
         }
         btn("새로고침") { load() }
         btn("복사") { copy() }
@@ -41,6 +47,11 @@ class LogActivity : Activity() {
                     if (!isFinishing && !isDestroyed) load()
                 }
             }
+        }
+        modeBtn = btn("핵심만") {
+            showRawLogcat = !showRawLogcat
+            modeBtn.text = if (showRawLogcat) "전체중" else "핵심만"
+            load()
         }
         root.addView(row)
 
@@ -59,13 +70,21 @@ class LogActivity : Activity() {
         if (isLoading) return
         isLoading = true
         tv.text = "불러오는 중..."
+        val rawMode = showRawLogcat
         Thread {
             try {
+                val appLog = AppLog.readFile(this, "app.log")
+                val hevLog = AppLog.readFile(this, "hev.log")
+                val crashLog = AppLog.readCrashBuffer()
+                val logcatText = if (rawMode) AppLog.readLogcat() else AppLog.readLogcatFiltered()
+                val errorSummary = AppLog.extractErrorSummary(appLog, hevLog, crashLog, logcatText)
+
                 val sb = StringBuilder()
-                sb.append("=== app.log ===\n").append(AppLog.readFile(this, "app.log"))
-                sb.append("\n=== hev.log ===\n").append(AppLog.readFile(this, "hev.log"))
-                sb.append("\n=== crash 버퍼 ===\n").append(AppLog.readCrashBuffer())
-                sb.append("\n=== logcat (이 앱) ===\n").append(AppLog.readLogcat())
+                sb.append("=== crash 버퍼 ===\n").append(crashLog)
+                sb.append("\n=== hev.log ===\n").append(hevLog.takeLast(30_000))
+                sb.append(if (rawMode) "\n=== logcat (전체 원본) ===\n" else "\n=== logcat (MyInternet · 에러) ===\n").append(logcatText)
+                sb.append("\n=== app.log ===\n").append(appLog.takeLast(80_000))
+                sb.append("\n\n=== 최근 오류 요약 ===\n").append(errorSummary)
                 text = sb.toString().takeLast(200_000)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {

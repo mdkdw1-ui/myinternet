@@ -69,7 +69,63 @@ object AppLog {
         }
     }
 
-    fun readLogcat(): String = runCmdWithTimeout(arrayOf("logcat", "-d", "-v", "time", "-t", "500"))
+    private val noiseMarkers = arrayOf(
+        "VRI[", "BLASTBufferQueue", "HWUI", "TDesigner", "LiveIconUtils",
+        "AppIconSolution", "Kumiho", "AbsListView", "InputTransport",
+        "InputMethod", "Insets", "ImeFocusController", "ImeTracker",
+        "Choreographer", "BBA2", "vendor.perf.ems.egg", "GSC",
+        "ScrollView", "Surface (", "ViewRootImpl", "CompatibilityInfo",
+        "NativeTurbo", "DecorView", "WindowOnBackDispatcher", "ResourcesManager",
+        "OpenGLRenderer", "Adreno", "Mali", "BufferQueue", "Toast"
+    )
+
+    private fun isNoiseLine(line: String): Boolean {
+        for (m in noiseMarkers) {
+            if (line.contains(m)) return true
+        }
+        return false
+    }
+
+    fun readLogcat(): String = runCmdWithTimeout(arrayOf("logcat", "-d", "-v", "time", "-t", "800"))
+
+    fun readLogcatFiltered(): String {
+        val raw = runCmdWithTimeout(arrayOf("logcat", "-d", "-v", "time", "-t", "1500"))
+        if (raw.startsWith("(실행 실패")) return raw
+        val filtered = raw.lineSequence()
+            .filter { line ->
+                line.isNotBlank() && !isNoiseLine(line) && (
+                    line.contains("MI-") ||
+                    line.contains(" E/") ||
+                    line.startsWith("E/") ||
+                    line.contains(" F/") ||
+                    line.startsWith("F/") ||
+                    line.contains("AndroidRuntime") ||
+                    line.contains("FATAL EXCEPTION") ||
+                    line.contains("Caused by:")
+                )
+            }
+            .toList()
+        return if (filtered.isEmpty()) "(핵심 로그 또는 에러 없음)" else filtered.takeLast(400).joinToString("\n")
+    }
+
+    fun extractErrorSummary(vararg sources: String): String {
+        val errKeywords = arrayOf(
+            " E/", " F/", "실패", "오류", "중단", "거부", "예외",
+            "비정상", "초과", "Exception", "Error", "FATAL",
+            "Caused by:", "ECONN", "ETIMEDOUT", "ENOBUFS"
+        )
+        val out = ArrayList<String>()
+        for (src in sources) {
+            for (line in src.lineSequence()) {
+                val t = line.trim()
+                if (t.isEmpty() || isNoiseLine(t)) continue
+                if (t == "(없음)" || t == "(핵심 로그 또는 에러 없음)") continue
+                val isErr = t.startsWith("E/") || errKeywords.any { t.contains(it) }
+                if (isErr) out.add(t)
+            }
+        }
+        return if (out.isEmpty()) "(최근 오류 없음)" else out.distinct().takeLast(80).joinToString("\n")
+    }
 
     fun readCrashBuffer(): String = runCmdWithTimeout(arrayOf("logcat", "-d", "-b", "crash", "-v", "time", "-t", "200"))
 

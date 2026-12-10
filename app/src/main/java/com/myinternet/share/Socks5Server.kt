@@ -156,6 +156,25 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         }
     }
 
+    private fun isVirtualTunnelBytes(a: ByteArray): Boolean {
+        if (a.size != 4) return false
+        val b0 = a[0].toInt() and 255
+        val b1 = a[1].toInt() and 255
+        return (b0 == 100 && b1 in 64..127) || (b0 == 198 && b1 in 18..19)
+    }
+
+    private fun isVirtualTunnelIp(host: String): Boolean {
+        if (host.isEmpty() || host.contains(':')) return false
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val b0 = parts[0].toIntOrNull() ?: return false
+        val b1 = parts[1].toIntOrNull() ?: return false
+        val b2 = parts[2].toIntOrNull() ?: return false
+        val b3 = parts[3].toIntOrNull() ?: return false
+        if (b0 !in 0..255 || b1 !in 0..255 || b2 !in 0..255 || b3 !in 0..255) return false
+        return (b0 == 100 && b1 in 64..127) || (b0 == 198 && b1 in 18..19)
+    }
+
     private fun resolveViaDoh(host: String): List<InetAddress> {
         val now = System.currentTimeMillis()
         if (now < dohCooldownUntil) return emptyList()
@@ -238,7 +257,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
-        if (host.startsWith("198.18.")) { reply(o, 5); return }
+        if (isVirtualTunnelIp(host)) { reply(o, 5); return }
 
         try {
             if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
@@ -383,6 +402,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                                 if (idx + 6 > end) continue
                                 val a = buf.copyOfRange(idx, idx + 4)
                                 idx += 4
+                                if (isVirtualTunnelBytes(a)) continue
                                 InetAddress.getByAddress(a)
                             }
                             4 -> {
