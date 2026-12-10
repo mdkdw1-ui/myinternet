@@ -127,11 +127,14 @@ class BraveVPNService : VpnService() {
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
 
-            if (mode == "local") {
-                // 단독 보호 모드에서는 본 앱만 제외하여 내장 SOCKS5/서버가 실제 망으로 나가도록 유지
+            val useBridge = FirewallManager.isEnabled(this) &&
+                (mode == "local" || FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY)
+
+            if (useBridge) {
+                // 동적 백그라운드 차단/로컬 보호 모드에서는 본 앱만 제외하고 모든 앱을 TunFirewallBridge로 필터링
                 builder.addDisallowedApplication(packageName)
             } else {
-                // 핫스팟 클라이언트 모드에서는 VpnService.Builder로 앱별 차단/허용 적용
+                // 핫스팟 클라이언트 정적 모드(항상 차단/허용)에서는 VpnService.Builder로 적용
                 FirewallManager.applyToVpnBuilder(this, builder)
             }
 
@@ -172,7 +175,7 @@ class BraveVPNService : VpnService() {
                 targetPort = ls.boundPort
             }
 
-            val hevTunFd = if (mode == "local" && FirewallManager.isEnabled(this)) {
+            val hevTunFd = if (useBridge) {
                 val bridge = TunFirewallBridge(applicationContext, fd)
                 bridge.start()
                 tunBridge = bridge
@@ -186,7 +189,7 @@ class BraveVPNService : VpnService() {
             val udpMode = if (mode == "tcp") "tcp" else "udp"
 
             // mapdns는 항상 유지해야 광고 차단(ATYP=3 도메인 전달)과 DNS 토글이 즉시 전환됨
-            val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 10000"
+            val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 20000"
 
             cfg.writeText(
                 """
@@ -222,7 +225,7 @@ class BraveVPNService : VpnService() {
             currentActiveMode = mode
             lastError = ""
             AppLog.i("vpn", "터널 시작: host=$targetHost:$targetPort mode=$mode fw=${FirewallManager.summaryText(this)}")
-            startStats()
+            startStats(host, mode)
         } catch (t: Throwable) {
             lastError = t.message ?: t.javaClass.simpleName
             AppLog.e("vpn", "터널 시작 실패", t)
@@ -231,11 +234,29 @@ class BraveVPNService : VpnService() {
         }
     }
 
-    private fun startStats() {
+    private fun startStats(host: String, mode: String) {
         statsThread = thread(isDaemon = true) {
+            var recoverCount = 0
             try {
                 while (!Thread.currentThread().isInterrupted && running) {
-                    Thread.sleep(5000)
+                    Thread.sleep(3000)
+                    if (!running) break
+                    val bridgeDead = tunBridge?.let { !it.isAlive() } ?: false
+                    val socksDead = mode == "local" && (localSocks?.isHealthy() == false)
+                    if (bridgeDead || socksDead) {
+                        AppLog.e("vpn", "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead) → 자동 복구 시도")
+                        if (recoverCount < 3) {
+                            recoverCount++
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                if (running) startTunnel(host, mode)
+                            }
+                        } else {
+                            lastError = "로컬 터널이 중단되어 자동 중지됨"
+                            stopTunnel()
+                            stopSelf()
+                        }
+                        break
+                    }
                     val s = getStatsSafe() ?: continue
                     if (s.size >= 4) AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
                 }

@@ -36,6 +36,9 @@ class MainActivity : Activity() {
     private lateinit var qrView: ImageView
     private lateinit var statsText: TextView
     private var firewallStatusTv: TextView? = null
+    private var swFirewallMain: Switch? = null
+    private var btnUsageAccessMain: Button? = null
+    private var suppressFwSwitch = false
     private var adblockStatusTv: TextView? = null
     private var dnsStatusTv: TextView? = null
 
@@ -79,7 +82,7 @@ class MainActivity : Activity() {
                 hostEt.setText(detected)
             }
         }
-        firewallStatusTv?.text = FirewallManager.summaryText(this)
+        syncFirewallCard()
         refresh()
     }
 
@@ -1115,7 +1118,18 @@ class MainActivity : Activity() {
 
         adblockStatusTv?.text = getAdGuardStatus()
         dnsStatusTv?.text = getDnsStatus()
+        syncFirewallCard()
+    }
+
+    private fun syncFirewallCard() {
+        suppressFwSwitch = true
+        swFirewallMain?.isChecked = FirewallManager.isEnabled(this)
+        suppressFwSwitch = false
         firewallStatusTv?.text = FirewallManager.summaryText(this)
+        val needUsage = FirewallManager.isEnabled(this) &&
+            FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY &&
+            !ForegroundAppTracker.hasUsageAccess(this)
+        btnUsageAccessMain?.visibility = if (needUsage) View.VISIBLE else View.GONE
     }
 
     override fun onDestroy() {
@@ -1163,12 +1177,19 @@ class MainActivity : Activity() {
             setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
             setBackgroundColor(Color.WHITE)
         }
-        val fwTitle = TextView(this).apply {
-            text = "🛡️ 앱별 방화벽 (차단 / 허용)"
+        val fwSwitch = Switch(this).apply {
+            text = "🛡️ 방화벽 (실행 중만 허용 · 백그라운드 차단)"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#212121"))
+            isChecked = FirewallManager.isEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (suppressFwSwitch) return@setOnCheckedChangeListener
+                FirewallManager.setEnabled(this@MainActivity, isChecked)
+                syncFirewallCard()
+                reapplyFirewallIfActive()
+            }
         }
+        swFirewallMain = fwSwitch
         val fwStatus = TextView(this).apply {
             text = FirewallManager.summaryText(this@MainActivity)
             textSize = 12f
@@ -1176,8 +1197,16 @@ class MainActivity : Activity() {
             setPadding(0, (4 * d).toInt(), 0, (8 * d).toInt())
         }
         firewallStatusTv = fwStatus
+        val usageBtn = Button(this).apply {
+            text = "⚠️ 백그라운드 앱 정밀 차단 → 사용 정보 권한 허용"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#FFF3E0"))
+            setTextColor(Color.parseColor("#E65100"))
+            setOnClickListener { ForegroundAppTracker.openUsageAccessSettings(this@MainActivity) }
+        }
+        btnUsageAccessMain = usageBtn
         val btnFirewall = Button(this).apply {
-            text = "앱별 방화벽 설정 열기"
+            text = "앱별 방화벽 상세 설정 (예외·항상 차단/허용)"
             textSize = 13f
             setBackgroundColor(Color.parseColor("#283593"))
             setTextColor(Color.WHITE)
@@ -1186,10 +1215,14 @@ class MainActivity : Activity() {
                 startActivityForResult(Intent(this@MainActivity, FirewallActivity::class.java), 103)
             }
         }
-        fwCard.addView(fwTitle)
+        fwCard.addView(fwSwitch)
         fwCard.addView(fwStatus)
+        fwCard.addView(usageBtn, LinearLayout.LayoutParams(-1, (42 * d).toInt()).apply {
+            setMargins(0, 0, 0, (6 * d).toInt())
+        })
         fwCard.addView(btnFirewall, LinearLayout.LayoutParams(-1, (44 * d).toInt()))
         root.addView(fwCard, LinearLayout.LayoutParams(-1, -2).apply { setMargins(4, 0, 4, (8 * d).toInt()) })
+        syncFirewallCard()
 
         root.addView(buildToggleCard(d, "🛡️ DNS 보호 (DoH 1.1.1.1)",
             "토글 ON 시 암호화 DoH DNS 사용, OFF 시 일반 시스템 DNS (서버 무관 즉시 적용)", FeatureFlags.DNS_ENABLED))
@@ -1226,7 +1259,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 adblockStatus.text = getAdGuardStatus()
                 dnsStatus.text = getDnsStatus()
-                firewallStatusTv?.text = FirewallManager.summaryText(this@MainActivity)
+                syncFirewallCard()
             }
         }
         statusCard.addView(refreshBtn, LinearLayout.LayoutParams(-1, (40 * d).toInt())

@@ -7,7 +7,9 @@ import java.io.OutputStream
 import java.net.*
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import kotlin.concurrent.thread
 
@@ -16,24 +18,31 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     private var server: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
-    private val connectionLimit = java.util.concurrent.Semaphore(300)
+    private val connectionLimit = java.util.concurrent.Semaphore(1024)
+    private val dohLimit = java.util.concurrent.Semaphore(10)
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
     @Volatile private var running = false
+    @Volatile private var dohFailCount = 0
+    @Volatile private var dohCooldownUntil = 0L
     @Volatile var boundPort: Int = port
         private set
     val activeConnections = AtomicInteger(0)
 
     private val dnsCache = object : LinkedHashMap<String, DnsEntry>(200, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DnsEntry>?): Boolean {
-            return size > 1000
+            return size > 1500
         }
     }
+
+    fun isHealthy(): Boolean = running && server?.isClosed == false
 
     fun clearDnsCache() {
         synchronized(dnsCache) {
             dnsCache.clear()
         }
+        dohFailCount = 0
+        dohCooldownUntil = 0L
     }
 
     fun start() {
@@ -84,7 +93,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     private fun handle(c: Socket) {
         if (!connectionLimit.tryAcquire()) {
-            AppLog.e("srv", "연결 거부: 최대 접속자 수 초과")
+            AppLog.e("srv", "연결 거부: 최대 접속자 수 초과 (1024)")
             try { c.close() } catch (_: Exception) {}
             return
         }
@@ -115,8 +124,6 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 else -> return
             }
             val dport = i.readUnsignedShort()
-
-            c.soTimeout = 0
 
             when (cmd) {
                 1 -> tcpConnect(c, i, o, host, dport)
@@ -150,6 +157,11 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     private fun resolveViaDoh(host: String): List<InetAddress> {
+        val now = System.currentTimeMillis()
+        if (now < dohCooldownUntil) return emptyList()
+        if (!dohLimit.tryAcquire(600, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            return emptyList()
+        }
         var conn: HttpsURLConnection? = null
         return try {
             val q = URLEncoder.encode(host, "UTF-8")
@@ -157,12 +169,15 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             val c = (url.openConnection() as HttpsURLConnection).apply {
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/dns-json")
-                connectTimeout = 1500
-                readTimeout = 1500
+                connectTimeout = 1000
+                readTimeout = 1200
                 useCaches = false
             }
             conn = c
-            if (c.responseCode != 200) return emptyList()
+            if (c.responseCode != 200) {
+                if (++dohFailCount >= 3) dohCooldownUntil = System.currentTimeMillis() + 15_000L
+                return emptyList()
+            }
             val body = c.inputStream.bufferedReader().use { it.readText() }
             val json = org.json.JSONObject(body)
             val answers = json.optJSONArray("Answer") ?: return emptyList()
@@ -177,11 +192,17 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                     } catch (_: Exception) {}
                 }
             }
+            if (out.isNotEmpty()) {
+                dohFailCount = 0
+                dohCooldownUntil = 0L
+            }
             out
         } catch (_: Throwable) {
+            if (++dohFailCount >= 3) dohCooldownUntil = System.currentTimeMillis() + 15_000L
             emptyList()
         } finally {
             try { conn?.disconnect() } catch (_: Throwable) {}
+            dohLimit.release()
         }
     }
 
@@ -238,15 +259,16 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             val targets = if (v4Only.isNotEmpty()) v4Only.take(3) else addrs.take(3)
 
             for (a in targets) {
-                if (System.currentTimeMillis() - startTime > 15000) {
-                    err = Exception("전체 타임아웃 15초 초과")
+                if (!running || System.currentTimeMillis() - startTime > 10000) {
+                    err = Exception("전체 타임아웃 10초 초과")
                     break
                 }
                 val s = Socket()
                 try {
                     s.tcpNoDelay = true
                     s.keepAlive = true
-                    s.connect(InetSocketAddress(a, dport), 6000)
+                    s.connect(InetSocketAddress(a, dport), 4000)
+                    s.soTimeout = 180_000
                     r = s
                     break
                 } catch (e: Exception) {
@@ -263,17 +285,41 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             return
         }
         activeSockets.add(rs)
-        reply(o, 0)
-        val t = thread(isDaemon = true) {
-            try { rs.getInputStream().copyTo(o, 65536) } catch (_: Exception) {}
-            try { c.shutdownOutput() } catch (_: Exception) {}
+        try {
+            c.soTimeout = 180_000
+            reply(o, 0)
+            val remoteEndedCleanly = AtomicBoolean(false)
+            val remoteErrored = AtomicBoolean(false)
+            val t = thread(isDaemon = true) {
+                try {
+                    rs.getInputStream().copyTo(o, 65536)
+                    remoteEndedCleanly.set(true)
+                } catch (_: Exception) {
+                    remoteErrored.set(true)
+                } finally {
+                    try { c.shutdownOutput() } catch (_: Exception) {}
+                    if (remoteErrored.get()) {
+                        try { c.close() } catch (_: Exception) {}
+                    }
+                }
+            }
+            var clientErrored = false
+            try {
+                i.copyTo(rs.getOutputStream(), 65536)
+            } catch (_: Exception) {
+                clientErrored = true
+            }
+            if (clientErrored || remoteErrored.get() || remoteEndedCleanly.get()) {
+                try { rs.close() } catch (_: Exception) {}
+                t.join(1500)
+            } else {
+                try { rs.shutdownOutput() } catch (_: Exception) {}
+                t.join(10000)
+            }
+        } finally {
+            activeSockets.remove(rs)
+            try { rs.close() } catch (_: Exception) {}
         }
-        try { i.copyTo(rs.getOutputStream(), 65536) } catch (_: Exception) {}
-        try { rs.shutdownOutput() } catch (_: Exception) {}
-        try { rs.soTimeout = 30000 } catch (_: Exception) {}
-        t.join(30000)
-        activeSockets.remove(rs)
-        try { rs.close() } catch (_: Exception) {}
     }
 
     private fun sameAddress(a: InetAddress, b: InetAddress): Boolean {
@@ -293,7 +339,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
         val us = DatagramSocket(0)
         activeDatagrams.add(us)
-        try { us.soTimeout = 60000 } catch (_: Exception) {}
+        try { us.soTimeout = 30000 } catch (_: Exception) {}
+        try { c.soTimeout = 30000 } catch (_: Exception) {}
 
         val bnd = if (c.localAddress is Inet4Address) ByteArray(4) else ByteArray(16)
         val rep = ByteArrayOutputStream()
@@ -305,21 +352,21 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         o.flush()
 
         val clientAddr: InetAddress = c.inetAddress
+        val lastActive = AtomicLong(System.currentTimeMillis())
         thread(isDaemon = true) {
             val hdr = 22
             val buf = ByteArray(65535 + hdr)
             val p = DatagramPacket(buf, hdr, buf.size - hdr)
             val sp = DatagramPacket(buf, 0)
             var clientPort = -1
-            var lastActive = System.currentTimeMillis()
             try {
                 while (running && !us.isClosed) {
                     p.setData(buf, hdr, buf.size - hdr)
                     try {
                         us.receive(p)
-                        lastActive = System.currentTimeMillis()
+                        lastActive.set(System.currentTimeMillis())
                     } catch (_: SocketTimeoutException) {
-                        if (System.currentTimeMillis() - lastActive > 60000) break
+                        if (System.currentTimeMillis() - lastActive.get() > 60000) break
                         continue
                     }
 
@@ -389,10 +436,22 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             } finally {
                 activeDatagrams.remove(us)
                 try { us.close() } catch (_: Exception) {}
+                // UDP 릴레이 종료 시 TCP 제어 소켓도 즉시 닫아 세마포어/스레드 누수 방지
+                try { c.close() } catch (_: Exception) {}
             }
         }
-        try { while (i.read() >= 0) { } } catch (_: Exception) {}
-        activeDatagrams.remove(us)
-        try { us.close() } catch (_: Exception) {}
+        try {
+            while (running && !us.isClosed) {
+                try {
+                    if (i.read() < 0) break
+                } catch (_: SocketTimeoutException) {
+                    if (us.isClosed || System.currentTimeMillis() - lastActive.get() > 65000) break
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            activeDatagrams.remove(us)
+            try { us.close() } catch (_: Exception) {}
+        }
     }
 }

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
@@ -22,15 +23,14 @@ class TunFirewallBridge(
     private val tunFd: ParcelFileDescriptor
 ) {
     private data class FlowKey(val proto: Int, val srcPort: Int, val dstIp: Int, val dstPort: Int)
+    private data class FlowEntry(val uid: Int, val resolvedAt: Long)
 
     private val pfdBridge: ParcelFileDescriptor
     private val pfdHev: ParcelFileDescriptor
     private val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     @Volatile private var running = true
-    @Volatile private var cachedFwVersion = FirewallManager.version
-    private val uidCache = ConcurrentHashMap<Int, Boolean>()
-    private val flowCache = ConcurrentHashMap<FlowKey, Boolean>()
+    private val flowUidCache = ConcurrentHashMap<FlowKey, FlowEntry>()
 
     private var upThread: Thread? = null
     private var downThread: Thread? = null
@@ -48,7 +48,15 @@ class TunFirewallBridge(
         try { Os.close(fd1) } catch (_: Throwable) {}
     }
 
+    fun isAlive(): Boolean {
+        if (!running) return false
+        val u = upThread
+        val d = downThread
+        return u != null && u.isAlive && d != null && d.isAlive
+    }
+
     fun start() {
+        ForegroundAppTracker.start(ctx)
         val tunIn = FileInputStream(tunFd.fileDescriptor)
         val tunOut = FileOutputStream(tunFd.fileDescriptor)
         val bridgeFd = pfdBridge.fileDescriptor
@@ -57,16 +65,25 @@ class TunFirewallBridge(
             val buf = ByteArray(32768)
             try {
                 while (running) {
-                    val n = tunIn.read(buf)
+                    val n = try {
+                        tunIn.read(buf)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN) {
+                            Thread.sleep(1)
+                            continue
+                        }
+                        throw e
+                    }
                     if (n <= 0) {
                         if (n < 0) break
                         continue
                     }
                     if (!shouldDropPacket(buf, n)) {
-                        Os.write(bridgeFd, buf, 0, n)
+                        writeBridgeWithRetry(bridgeFd, buf, n)
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (running) AppLog.e("fw", "TunFirewallBridge upThread 중단", t)
             }
         }
 
@@ -74,26 +91,68 @@ class TunFirewallBridge(
             val buf = ByteArray(32768)
             try {
                 while (running) {
-                    val n = Os.read(bridgeFd, buf, 0, buf.size)
+                    val n = try {
+                        Os.read(bridgeFd, buf, 0, buf.size)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN) {
+                            Thread.sleep(1)
+                            continue
+                        }
+                        throw e
+                    }
                     if (n <= 0) {
                         if (n < 0) break
                         continue
                     }
-                    tunOut.write(buf, 0, n)
+                    try {
+                        tunOut.write(buf, 0, n)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN || e.errno == OsConstants.ENOBUFS) {
+                            Thread.sleep(1)
+                            continue
+                        }
+                        throw e
+                    }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (running) AppLog.e("fw", "TunFirewallBridge downThread 중단", t)
+            }
+        }
+    }
+
+    private fun writeBridgeWithRetry(fd: FileDescriptor, buf: ByteArray, len: Int) {
+        var tries = 0
+        while (running) {
+            try {
+                Os.write(fd, buf, 0, len)
+                return
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EINTR) {
+                    continue
+                }
+                if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.ENOBUFS) {
+                    if (++tries <= 3) {
+                        Thread.sleep(1)
+                        continue
+                    }
+                    // 버퍼 포화 시 단일 IP 패킷 드롭으로 스레드 생존 보장 (TCP 재전송 처리)
+                    return
+                }
+                throw e
             }
         }
     }
 
     fun stop() {
         running = false
+        ForegroundAppTracker.stop(ctx)
         try { pfdBridge.close() } catch (_: Throwable) {}
         try { pfdHev.close() } catch (_: Throwable) {}
         try { upThread?.interrupt() } catch (_: Throwable) {}
         try { downThread?.interrupt() } catch (_: Throwable) {}
         upThread = null
         downThread = null
+        flowUidCache.clear()
     }
 
     private fun shouldDropPacket(buf: ByteArray, len: Int): Boolean {
@@ -106,13 +165,6 @@ class TunFirewallBridge(
         val proto = buf[9].toInt() and 0xFF
         if (proto != OsConstants.IPPROTO_TCP && proto != OsConstants.IPPROTO_UDP) return false
 
-        val curVer = FirewallManager.version
-        if (curVer != cachedFwVersion) {
-            uidCache.clear()
-            flowCache.clear()
-            cachedFwVersion = curVer
-        }
-
         val srcPort = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
         val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
         val dstIpInt = ((buf[16].toInt() and 0xFF) shl 24) or
@@ -120,18 +172,24 @@ class TunFirewallBridge(
             ((buf[18].toInt() and 0xFF) shl 8) or
             (buf[19].toInt() and 0xFF)
 
+        val now = System.currentTimeMillis()
         val key = FlowKey(proto, srcPort, dstIpInt, dstPort)
-        flowCache[key]?.let { return it }
-
-        val srcBytes = buf.copyOfRange(12, 16)
-        val dstBytes = buf.copyOfRange(16, 20)
-        val uid = resolveUid(proto, srcBytes, srcPort, dstBytes, dstPort)
+        val cached = if (proto == OsConstants.IPPROTO_UDP && dstPort == 53) null else flowUidCache[key]
+        val uid = if (cached != null && now - cached.resolvedAt < 15_000L) {
+            cached.uid
+        } else {
+            val srcBytes = buf.copyOfRange(12, 16)
+            val dstBytes = buf.copyOfRange(16, 20)
+            val found = resolveUid(proto, srcBytes, srcPort, dstBytes, dstPort)
+            if (found > 0) {
+                if (flowUidCache.size > 2048) flowUidCache.clear()
+                flowUidCache[key] = FlowEntry(found, now)
+            }
+            found
+        }
         if (uid <= 0) return false
 
-        val blocked = uidCache.getOrPut(uid) { FirewallManager.isUidBlocked(ctx, uid) }
-        if (flowCache.size > 2048) flowCache.clear()
-        flowCache[key] = blocked
-        return blocked
+        return FirewallManager.isUidBlockedDynamic(ctx, uid)
     }
 
     private fun resolveUid(

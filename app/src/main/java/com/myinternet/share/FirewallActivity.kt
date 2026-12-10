@@ -36,8 +36,10 @@ class FirewallActivity : Activity() {
 
     private lateinit var swEnable: Switch
     private lateinit var swWg: Switch
+    private lateinit var btnModeForeground: Button
     private lateinit var btnModeBlacklist: Button
     private lateinit var btnModeWhitelist: Button
+    private lateinit var btnUsageAccess: Button
     private lateinit var tvSummary: TextView
     private lateinit var etSearch: EditText
     private lateinit var listView: ListView
@@ -57,6 +59,11 @@ class FirewallActivity : Activity() {
         super.onCreate(savedInstanceState)
         buildUI()
         loadInstalledApps()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateControlsState()
     }
 
     private fun buildUI() {
@@ -127,8 +134,8 @@ class FirewallActivity : Activity() {
         }
 
         swWg = Switch(this).apply {
-            text = "WireGuard에도 방화벽 적용"
-            textSize = 13f
+            text = "WireGuard에도 정적 규칙(항상 차단/허용) 적용"
+            textSize = 12f
             isChecked = FirewallManager.isApplyToWireGuard(this@FirewallActivity)
             setPadding(0, (6 * d).toInt(), 0, (6 * d).toInt())
             setOnCheckedChangeListener { _, checked ->
@@ -141,9 +148,19 @@ class FirewallActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, (6 * d).toInt(), 0, (4 * d).toInt())
         }
+        btnModeForeground = Button(this).apply {
+            text = "백그라운드 차단\n(실행 중만 허용)"
+            textSize = 11f
+            setOnClickListener {
+                FirewallManager.setMode(this@FirewallActivity, FirewallManager.Mode.FOREGROUND_ONLY)
+                hasChanges = true
+                updateControlsState()
+                applyFilter()
+            }
+        }
         btnModeBlacklist = Button(this).apply {
-            text = "차단 모드\n(선택 앱 차단)"
-            textSize = 12f
+            text = "항상 차단\n(선택 앱)"
+            textSize = 11f
             setOnClickListener {
                 FirewallManager.setMode(this@FirewallActivity, FirewallManager.Mode.BLACKLIST)
                 hasChanges = true
@@ -152,8 +169,8 @@ class FirewallActivity : Activity() {
             }
         }
         btnModeWhitelist = Button(this).apply {
-            text = "허용 모드\n(선택 앱만 허용)"
-            textSize = 12f
+            text = "항상 허용\n(선택 앱만)"
+            textSize = 11f
             setOnClickListener {
                 FirewallManager.setMode(this@FirewallActivity, FirewallManager.Mode.WHITELIST)
                 hasChanges = true
@@ -161,22 +178,38 @@ class FirewallActivity : Activity() {
                 applyFilter()
             }
         }
-        modeRow.addView(btnModeBlacklist, LinearLayout.LayoutParams(0, (48 * d).toInt(), 1f).apply {
-            setMargins(0, 0, (4 * d).toInt(), 0)
+        modeRow.addView(btnModeForeground, LinearLayout.LayoutParams(0, (50 * d).toInt(), 1.2f).apply {
+            setMargins(0, 0, (3 * d).toInt(), 0)
         })
-        modeRow.addView(btnModeWhitelist, LinearLayout.LayoutParams(0, (48 * d).toInt(), 1f).apply {
-            setMargins((4 * d).toInt(), 0, 0, 0)
+        modeRow.addView(btnModeBlacklist, LinearLayout.LayoutParams(0, (50 * d).toInt(), 1f).apply {
+            setMargins((3 * d).toInt(), 0, (3 * d).toInt(), 0)
         })
+        modeRow.addView(btnModeWhitelist, LinearLayout.LayoutParams(0, (50 * d).toInt(), 1f).apply {
+            setMargins((3 * d).toInt(), 0, 0, 0)
+        })
+
+        btnUsageAccess = Button(this).apply {
+            text = "⚠️ 사용 정보 접근 권한 허용하기 (백그라운드 앱 판별에 필요)"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#FFF3E0"))
+            setTextColor(Color.parseColor("#E65100"))
+            setOnClickListener {
+                ForegroundAppTracker.openUsageAccessSettings(this@FirewallActivity)
+            }
+        }
 
         tvSummary = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.parseColor("#1565C0"))
-            setPadding(0, (4 * d).toInt(), 0, 0)
+            setPadding(0, (6 * d).toInt(), 0, 0)
         }
 
         controlCard.addView(swEnable)
         controlCard.addView(swWg)
         controlCard.addView(modeRow)
+        controlCard.addView(btnUsageAccess, LinearLayout.LayoutParams(-1, (42 * d).toInt()).apply {
+            setMargins(0, (6 * d).toInt(), 0, 0)
+        })
         controlCard.addView(tvSummary)
         root.addView(controlCard, LinearLayout.LayoutParams(-1, -2).apply {
             setMargins(pad, (10 * d).toInt(), pad, (8 * d).toInt())
@@ -287,19 +320,30 @@ class FirewallActivity : Activity() {
     private fun updateControlsState() {
         val enabled = FirewallManager.isEnabled(this)
         val mode = FirewallManager.getMode(this)
-        swWg.isEnabled = enabled
-        if (mode == FirewallManager.Mode.BLACKLIST) {
-            btnModeBlacklist.setBackgroundColor(Color.parseColor("#C62828"))
-            btnModeBlacklist.setTextColor(Color.WHITE)
-            btnModeWhitelist.setBackgroundColor(Color.parseColor("#E0E0E0"))
-            btnModeWhitelist.setTextColor(Color.parseColor("#424242"))
-        } else {
-            btnModeWhitelist.setBackgroundColor(Color.parseColor("#2E7D32"))
-            btnModeWhitelist.setTextColor(Color.WHITE)
-            btnModeBlacklist.setBackgroundColor(Color.parseColor("#E0E0E0"))
-            btnModeBlacklist.setTextColor(Color.parseColor("#424242"))
+        swWg.isEnabled = enabled && mode != FirewallManager.Mode.FOREGROUND_ONLY
+
+        fun styleBtn(b: Button, active: Boolean, activeColor: String) {
+            if (active) {
+                b.setBackgroundColor(Color.parseColor(activeColor))
+                b.setTextColor(Color.WHITE)
+            } else {
+                b.setBackgroundColor(Color.parseColor("#E0E0E0"))
+                b.setTextColor(Color.parseColor("#424242"))
+            }
         }
-        tvSummary.text = FirewallManager.summaryText(this)
+
+        styleBtn(btnModeForeground, mode == FirewallManager.Mode.FOREGROUND_ONLY, "#00695C")
+        styleBtn(btnModeBlacklist, mode == FirewallManager.Mode.BLACKLIST, "#C62828")
+        styleBtn(btnModeWhitelist, mode == FirewallManager.Mode.WHITELIST, "#2E7D32")
+
+        val needUsage = mode == FirewallManager.Mode.FOREGROUND_ONLY && !ForegroundAppTracker.hasUsageAccess(this)
+        btnUsageAccess.visibility = if (needUsage) View.VISIBLE else View.GONE
+
+        tvSummary.text = if (mode == FirewallManager.Mode.FOREGROUND_ONLY && enabled) {
+            FirewallManager.summaryText(this) + "\n· 스위치 ON 앱은 화면이 꺼져도 백그라운드 허용"
+        } else {
+            FirewallManager.summaryText(this)
+        }
     }
 
     private fun updateTabButtons() {
@@ -446,9 +490,17 @@ class FirewallActivity : Activity() {
             if (!fwEnabled) {
                 holder.stateLabel.text = "허용"
                 holder.stateLabel.setTextColor(Color.parseColor("#9E9E9E"))
+            } else if (mode == FirewallManager.Mode.FOREGROUND_ONLY) {
+                if (selected) {
+                    holder.stateLabel.text = "백그라운드 허용"
+                    holder.stateLabel.setTextColor(Color.parseColor("#2E7D32"))
+                } else {
+                    holder.stateLabel.text = "실행 중만 허용"
+                    holder.stateLabel.setTextColor(Color.parseColor("#00695C"))
+                }
             } else if (mode == FirewallManager.Mode.BLACKLIST) {
                 if (selected) {
-                    holder.stateLabel.text = "차단됨"
+                    holder.stateLabel.text = "항상 차단"
                     holder.stateLabel.setTextColor(Color.parseColor("#C62828"))
                 } else {
                     holder.stateLabel.text = "허용"
@@ -456,7 +508,7 @@ class FirewallActivity : Activity() {
                 }
             } else {
                 if (selected) {
-                    holder.stateLabel.text = "허용됨"
+                    holder.stateLabel.text = "항상 허용"
                     holder.stateLabel.setTextColor(Color.parseColor("#2E7D32"))
                 } else {
                     holder.stateLabel.text = "차단"
