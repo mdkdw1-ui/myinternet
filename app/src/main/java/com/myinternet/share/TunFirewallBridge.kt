@@ -42,6 +42,7 @@ class TunFirewallBridge(
 
     private var upThread: Thread? = null
     private var downThread: Thread? = null
+    private val dnsTrace = ArrayDeque<String>()
 
     val hevFd: Int
         get() = pfdHev.fd
@@ -70,6 +71,74 @@ class TunFirewallBridge(
         return "alive=${isAlive()} upThread=${upThread?.isAlive == true} downThread=${downThread?.isAlive == true} " +
             "up=${upPackets.get()} down=${downPackets.get()} blocked=${blockedPackets.get()} drop=${writeDrops.get()} " +
             "lastUp=$upAgo lastDown=$downAgo cache=${flowUidCache.size}"
+    }
+
+    fun recentDnsTrace(): String {
+        synchronized(dnsTrace) {
+            return if (dnsTrace.isEmpty()) "(DNS 패킷 없음)" else dnsTrace.joinToString("\n")
+        }
+    }
+
+    private fun traceDnsIfMatch(dir: String, buf: ByteArray, len: Int, blocked: Boolean = false) {
+        try {
+            if (len < 24) return
+            val ver = (buf[0].toInt() ushr 4) and 0xF
+            if (ver != 4) return
+            val ihl = (buf[0].toInt() and 0xF) * 4
+            if (ihl < 20 || len < ihl + 4) return
+            val proto = buf[9].toInt() and 0xFF
+            if (proto != OsConstants.IPPROTO_UDP && proto != OsConstants.IPPROTO_TCP) return
+            val sport = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
+            val dport = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
+            if (sport != 53 && dport != 53 && sport != 853 && dport != 853) return
+
+            val srcIp = "${buf[12].toInt() and 255}.${buf[13].toInt() and 255}.${buf[14].toInt() and 255}.${buf[15].toInt() and 255}"
+            val dstIp = "${buf[16].toInt() and 255}.${buf[17].toInt() and 255}.${buf[18].toInt() and 255}.${buf[19].toInt() and 255}"
+            val pName = if (proto == OsConstants.IPPROTO_UDP) "UDP" else "TCP"
+            var extra = ""
+            if (proto == OsConstants.IPPROTO_UDP && (sport == 53 || dport == 53) && len >= ihl + 8 + 12) {
+                val dnsOff = ihl + 8
+                val qdCount = ((buf[dnsOff + 4].toInt() and 255) shl 8) or (buf[dnsOff + 5].toInt() and 255)
+                val anCount = ((buf[dnsOff + 6].toInt() and 255) shl 8) or (buf[dnsOff + 7].toInt() and 255)
+                val rcode = buf[dnsOff + 3].toInt() and 0x0F
+                var pos = dnsOff + 12
+                val qname = StringBuilder()
+                while (pos < len && qname.length < 120) {
+                    val l = buf[pos++].toInt() and 255
+                    if (l == 0) break
+                    if ((l and 0xC0) != 0 || pos + l > len) {
+                        pos = len
+                        break
+                    }
+                    if (qname.isNotEmpty()) qname.append('.')
+                    for (k in 0 until l) {
+                        val ch = (buf[pos + k].toInt() and 255)
+                        qname.append(if (ch in 33..126) ch.toChar() else '?')
+                    }
+                    pos += l
+                }
+                val qtype = if (qdCount > 0 && pos + 2 <= len) {
+                    ((buf[pos].toInt() and 255) shl 8) or (buf[pos + 1].toInt() and 255)
+                } else -1
+                val qtStr = when (qtype) {
+                    1 -> "A"
+                    28 -> "AAAA"
+                    65 -> "HTTPS"
+                    12 -> "PTR"
+                    16 -> "TXT"
+                    else -> if (qtype > 0) "T$qtype" else "?"
+                }
+                extra = " q=${qname.ifEmpty { "-" }} type=$qtStr" +
+                    if (dir == "DOWN") " rc=$rcode ans=$anCount" else ""
+            }
+            val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date())
+            val blk = if (blocked) " [BLOCKED]" else ""
+            val line = "$ts $dir $pName $srcIp:$sport->$dstIp:$dport len=$len$extra$blk"
+            synchronized(dnsTrace) {
+                if (dnsTrace.size >= 25) dnsTrace.removeFirst()
+                dnsTrace.addLast(line)
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun isTransientErrno(t: Throwable): Boolean {
@@ -109,7 +178,9 @@ class TunFirewallBridge(
                     }
                     upPackets.incrementAndGet()
                     lastUpAt = System.currentTimeMillis()
-                    if (!shouldDropPacket(buf, n)) {
+                    val drop = shouldDropPacket(buf, n)
+                    traceDnsIfMatch("UP", buf, n, drop)
+                    if (!drop) {
                         writeBridgeWithRetry(bridgeFd, buf, n)
                     } else {
                         blockedPackets.incrementAndGet()
@@ -137,6 +208,7 @@ class TunFirewallBridge(
                         if (n < 0) break
                         continue
                     }
+                    traceDnsIfMatch("DOWN", buf, n, false)
                     var tries = 0
                     while (running) {
                         try {

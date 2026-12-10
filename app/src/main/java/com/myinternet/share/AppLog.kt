@@ -110,6 +110,15 @@ object AppLog {
                 .append(" whitelist=").append(AdBlockFilterManager.whitelistSize()).append('\n')
         }
 
+        val hevTail = if (ctx != null) {
+            try {
+                val hf = File(ctx.filesDir, "hev.log")
+                if (hf.exists()) {
+                    synchronized(fileLock) { hf.readText() }.lineSequence().toList().takeLast(15).joinToString("\n")
+                } else "(hev.log 없음)"
+            } catch (t: Throwable) { "(hev.log 오류: ${t.message})" }
+        } else "-"
+
         val tail = try {
             val f = file
             if (f != null && f.exists()) {
@@ -117,7 +126,12 @@ object AppLog {
             } else "(app.log 없음)"
         } catch (t: Throwable) { "(app.log 오류: ${t.message})" }
 
-        sb.append("\n--- recent errors ---\n").append(extractErrorSummary(tail))
+        sb.append("\n--- recent dns (up/down) ---\n")
+            .append(BraveVPNService.activeBridge?.recentDnsTrace() ?: "(bridge 없음)")
+        sb.append("\n\n--- socks5 events ---\n")
+            .append(BraveVPNService.localSocksInstance?.recentEventsSummary() ?: "-")
+        sb.append("\n\n--- hev.log tail (15) ---\n").append(hevTail)
+        sb.append("\n\n--- recent errors ---\n").append(extractErrorSummary(tail, hevTail))
         sb.append("\n\n--- app.log tail (20) ---\n").append(tail).append('\n')
         return sb.toString()
     }

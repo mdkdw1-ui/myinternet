@@ -28,6 +28,9 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     @Volatile var boundPort: Int = port
         private set
     val activeConnections = AtomicInteger(0)
+    val activeTcp = AtomicInteger(0)
+    val activeUdp = AtomicInteger(0)
+    private val recentEvents = ArrayDeque<String>()
 
     private val dnsCache = object : LinkedHashMap<String, DnsEntry>(200, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DnsEntry>?): Boolean {
@@ -37,9 +40,23 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     fun isHealthy(): Boolean = running && server?.isClosed == false
 
+    private fun recordEvent(msg: String) {
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        synchronized(recentEvents) {
+            if (recentEvents.size >= 15) recentEvents.removeFirst()
+            recentEvents.addLast("$ts $msg")
+        }
+    }
+
+    fun recentEventsSummary(): String {
+        synchronized(recentEvents) {
+            return if (recentEvents.isEmpty()) "(이벤트 없음)" else recentEvents.joinToString("\n")
+        }
+    }
+
     fun diagSummary(): String {
         val rem = (dohCooldownUntil - System.currentTimeMillis()).coerceAtLeast(0L)
-        return "healthy=${isHealthy()} port=$boundPort active=${activeConnections.get()} dohFail=$dohFailCount dohCooldownMs=$rem"
+        return "healthy=${isHealthy()} port=$boundPort active=${activeConnections.get()}(tcp=${activeTcp.get()},udp=${activeUdp.get()}) dohFail=$dohFailCount dohCooldownMs=$rem"
     }
 
     fun clearDnsCache() {
@@ -98,6 +115,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     private fun handle(c: Socket) {
         if (!connectionLimit.tryAcquire()) {
+            recordEvent("연결 거부 (1024 초과)")
             AppLog.e("srv", "연결 거부: 최대 접속자 수 초과 (1024)")
             try { c.close() } catch (_: Exception) {}
             return
@@ -137,6 +155,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             }
         } catch (e: Exception) {
             if (e !is java.io.EOFException && e !is SocketException) {
+                recordEvent("세션 예외 ${e.javaClass.simpleName}: ${e.message}")
                 AppLog.e("srv", "세션 예외 ${e.javaClass.simpleName} ${e.message}")
             }
         } finally {
@@ -292,7 +311,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                     s.tcpNoDelay = true
                     s.keepAlive = true
                     s.connect(InetSocketAddress(a, dport), 4000)
-                    s.soTimeout = 180_000
+                    s.soTimeout = 90_000
                     r = s
                     break
                 } catch (e: Exception) {
@@ -304,13 +323,15 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
         val rs = r
         if (rs == null) {
+            recordEvent("CONNECT 실패 $host:$dport ${err?.javaClass?.simpleName}")
             AppLog.e("srv", "CONNECT 실패 $host:$dport ${err?.javaClass?.simpleName}")
             reply(o, 5)
             return
         }
+        activeTcp.incrementAndGet()
         activeSockets.add(rs)
         try {
-            c.soTimeout = 180_000
+            c.soTimeout = 90_000
             reply(o, 0)
             val remoteEndedCleanly = AtomicBoolean(false)
             val remoteErrored = AtomicBoolean(false)
@@ -341,6 +362,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 t.join(10000)
             }
         } finally {
+            activeTcp.decrementAndGet()
             activeSockets.remove(rs)
             try { rs.close() } catch (_: Exception) {}
         }
@@ -362,6 +384,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
         val us = DatagramSocket(0)
+        activeUdp.incrementAndGet()
         activeDatagrams.add(us)
         try { us.soTimeout = 30000 } catch (_: Exception) {}
         try { c.soTimeout = 30000 } catch (_: Exception) {}
@@ -475,6 +498,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             }
         } catch (_: Exception) {
         } finally {
+            activeUdp.decrementAndGet()
             activeDatagrams.remove(us)
             try { us.close() } catch (_: Exception) {}
         }
