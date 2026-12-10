@@ -10,12 +10,11 @@ import android.system.Os
 import android.system.OsConstants
 import java.io.File
 import java.io.FileDescriptor
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 class TunFirewallBridge(
@@ -31,6 +30,15 @@ class TunFirewallBridge(
 
     @Volatile private var running = true
     private val flowUidCache = ConcurrentHashMap<FlowKey, FlowEntry>()
+
+    val upPackets = AtomicLong(0)
+    val downPackets = AtomicLong(0)
+    val blockedPackets = AtomicLong(0)
+    val writeDrops = AtomicLong(0)
+    @Volatile var lastUpAt: Long = 0L
+        private set
+    @Volatile var lastDownAt: Long = 0L
+        private set
 
     private var upThread: Thread? = null
     private var downThread: Thread? = null
@@ -55,10 +63,31 @@ class TunFirewallBridge(
         return u != null && u.isAlive && d != null && d.isAlive
     }
 
+    fun diagSummary(): String {
+        val now = System.currentTimeMillis()
+        val upAgo = if (lastUpAt > 0) "${now - lastUpAt}ms" else "never"
+        val downAgo = if (lastDownAt > 0) "${now - lastDownAt}ms" else "never"
+        return "alive=${isAlive()} upThread=${upThread?.isAlive == true} downThread=${downThread?.isAlive == true} " +
+            "up=${upPackets.get()} down=${downPackets.get()} blocked=${blockedPackets.get()} drop=${writeDrops.get()} " +
+            "lastUp=$upAgo lastDown=$downAgo cache=${flowUidCache.size}"
+    }
+
+    private fun isTransientErrno(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is ErrnoException) {
+                val e = cur.errno
+                if (e == OsConstants.EINTR || e == OsConstants.EAGAIN || e == OsConstants.ENOBUFS) return true
+            }
+            cur = cur.cause
+        }
+        val msg = t.message ?: return false
+        return msg.contains("EAGAIN") || msg.contains("ENOBUFS") || msg.contains("Try again") || msg.contains("EINTR")
+    }
+
     fun start() {
         ForegroundAppTracker.start(ctx)
-        val tunIn = FileInputStream(tunFd.fileDescriptor)
-        val tunOut = FileOutputStream(tunFd.fileDescriptor)
+        val tunRawFd = tunFd.fileDescriptor
         val bridgeFd = pfdBridge.fileDescriptor
 
         upThread = thread(isDaemon = true, name = "fw-tun-up") {
@@ -66,20 +95,24 @@ class TunFirewallBridge(
             try {
                 while (running) {
                     val n = try {
-                        tunIn.read(buf)
-                    } catch (e: ErrnoException) {
-                        if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN) {
+                        Os.read(tunRawFd, buf, 0, buf.size)
+                    } catch (t: Throwable) {
+                        if (isTransientErrno(t)) {
                             Thread.sleep(1)
                             continue
                         }
-                        throw e
+                        throw t
                     }
                     if (n <= 0) {
                         if (n < 0) break
                         continue
                     }
+                    upPackets.incrementAndGet()
+                    lastUpAt = System.currentTimeMillis()
                     if (!shouldDropPacket(buf, n)) {
                         writeBridgeWithRetry(bridgeFd, buf, n)
+                    } else {
+                        blockedPackets.incrementAndGet()
                     }
                 }
             } catch (t: Throwable) {
@@ -93,25 +126,35 @@ class TunFirewallBridge(
                 while (running) {
                     val n = try {
                         Os.read(bridgeFd, buf, 0, buf.size)
-                    } catch (e: ErrnoException) {
-                        if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN) {
+                    } catch (t: Throwable) {
+                        if (isTransientErrno(t)) {
                             Thread.sleep(1)
                             continue
                         }
-                        throw e
+                        throw t
                     }
                     if (n <= 0) {
                         if (n < 0) break
                         continue
                     }
-                    try {
-                        tunOut.write(buf, 0, n)
-                    } catch (e: ErrnoException) {
-                        if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN || e.errno == OsConstants.ENOBUFS) {
-                            Thread.sleep(1)
-                            continue
+                    var tries = 0
+                    while (running) {
+                        try {
+                            Os.write(tunRawFd, buf, 0, n)
+                            downPackets.incrementAndGet()
+                            lastDownAt = System.currentTimeMillis()
+                            break
+                        } catch (t: Throwable) {
+                            if (isTransientErrno(t) && ++tries <= 5) {
+                                Thread.sleep(1)
+                                continue
+                            }
+                            if (isTransientErrno(t)) {
+                                writeDrops.incrementAndGet()
+                                break
+                            }
+                            throw t
                         }
-                        throw e
                     }
                 }
             } catch (t: Throwable) {
@@ -126,19 +169,16 @@ class TunFirewallBridge(
             try {
                 Os.write(fd, buf, 0, len)
                 return
-            } catch (e: ErrnoException) {
-                if (e.errno == OsConstants.EINTR) {
-                    continue
-                }
-                if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.ENOBUFS) {
-                    if (++tries <= 3) {
+            } catch (t: Throwable) {
+                if (isTransientErrno(t)) {
+                    if (++tries <= 5) {
                         Thread.sleep(1)
                         continue
                     }
-                    // 버퍼 포화 시 단일 IP 패킷 드롭으로 스레드 생존 보장 (TCP 재전송 처리)
+                    writeDrops.incrementAndGet()
                     return
                 }
-                throw e
+                throw t
             }
         }
     }

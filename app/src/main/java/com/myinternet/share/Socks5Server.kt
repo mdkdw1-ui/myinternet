@@ -37,6 +37,11 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     fun isHealthy(): Boolean = running && server?.isClosed == false
 
+    fun diagSummary(): String {
+        val rem = (dohCooldownUntil - System.currentTimeMillis()).coerceAtLeast(0L)
+        return "healthy=${isHealthy()} port=$boundPort active=${activeConnections.get()} dohFail=$dohFailCount dohCooldownMs=$rem"
+    }
+
     fun clearDnsCache() {
         synchronized(dnsCache) {
             dnsCache.clear()

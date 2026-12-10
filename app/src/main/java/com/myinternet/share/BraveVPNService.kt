@@ -179,8 +179,10 @@ class BraveVPNService : VpnService() {
                 val bridge = TunFirewallBridge(applicationContext, fd)
                 bridge.start()
                 tunBridge = bridge
+                activeBridge = bridge
                 bridge.hevFd
             } else {
+                activeBridge = null
                 fd.fd
             }
 
@@ -279,6 +281,7 @@ class BraveVPNService : VpnService() {
         }
         try { tunBridge?.stop() } catch (_: Throwable) {}
         tunBridge = null
+        activeBridge = null
         try { pfd?.close() } catch (_: Exception) {}
         pfd = null
         try { localSocks?.stop() } catch (_: Throwable) {}
@@ -302,6 +305,7 @@ class BraveVPNService : VpnService() {
         @Volatile var currentActiveMode = ""
         @Volatile var lastError = ""
         @Volatile var localSocksInstance: Socks5Server? = null
+        @Volatile var activeBridge: TunFirewallBridge? = null
 
         fun getStatsSafe(): LongArray? {
             if (!running) return null

@@ -1,7 +1,12 @@
 package com.myinternet.share
 
 import android.content.Context
+import android.os.Build
+import android.os.Process
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -10,16 +15,112 @@ import java.util.concurrent.TimeUnit
 
 object AppLog {
     private var file: File? = null
+    private var appCtx: Context? = null
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private const val MAX = 400_000L
+    const val DIAG_PORT = 19819
 
     private val fileLock = Any()
+    @Volatile private var diagStarted = false
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "AppLog-IO").apply { isDaemon = true }
     }
 
     fun init(ctx: Context) {
-        if (file == null) file = File(ctx.applicationContext.filesDir, "app.log")
+        synchronized(this) {
+            appCtx = ctx.applicationContext
+            if (file == null) file = File(ctx.applicationContext.filesDir, "app.log")
+            if (!diagStarted) {
+                diagStarted = true
+                startDiagServer()
+            }
+        }
+    }
+
+    private fun startDiagServer() {
+        val t = Thread({
+            var ss: ServerSocket? = null
+            try {
+                ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), DIAG_PORT))
+                }
+                while (!Thread.currentThread().isInterrupted) {
+                    val sock = try { ss.accept() } catch (_: Throwable) { break }
+                    Thread({
+                        try {
+                            sock.soTimeout = 1500
+                            val r = sock.getInputStream().bufferedReader()
+                            while (true) {
+                                val line = r.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val body = buildDiagReport().toByteArray(Charsets.UTF_8)
+                            val hdr = ("HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: text/plain; charset=utf-8\r\n" +
+                                "Content-Length: ${body.size}\r\n" +
+                                "Connection: close\r\n\r\n").toByteArray(Charsets.UTF_8)
+                            val os = sock.getOutputStream()
+                            os.write(hdr)
+                            os.write(body)
+                            os.flush()
+                        } catch (_: Throwable) {
+                        } finally {
+                            try { sock.close() } catch (_: Throwable) {}
+                        }
+                    }, "AppLog-DiagClient").apply { isDaemon = true }.start()
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { ss?.close() } catch (_: Throwable) {}
+            }
+        }, "AppLog-Diag")
+        t.isDaemon = true
+        t.start()
+    }
+
+    fun buildDiagReport(): String {
+        val sb = StringBuilder()
+        sb.append("pid=").append(Process.myPid())
+            .append(" sdk=").append(Build.VERSION.SDK_INT).append('\n')
+        sb.append("vpn: running=").append(BraveVPNService.running)
+            .append(" mode=").append(BraveVPNService.currentActiveMode.ifEmpty { "-" })
+            .append(" lastError=").append(BraveVPNService.lastError.ifEmpty { "-" }).append('\n')
+        val stats = BraveVPNService.getStatsSafe()
+        if (stats != null && stats.size >= 4) {
+            sb.append("hev.stats: tx=").append(stats[1]).append("B rx=").append(stats[3]).append("B\n")
+        } else {
+            sb.append("hev.stats: -\n")
+        }
+        sb.append("localSocks: ").append(BraveVPNService.localSocksInstance?.diagSummary() ?: "-").append('\n')
+        sb.append("bridge: ").append(BraveVPNService.activeBridge?.diagSummary() ?: "-").append('\n')
+        sb.append("server: running=").append(ServerService.running)
+            .append(" port=").append(ServerService.PORT)
+            .append(" clients=").append(ServerService.activeClientCount).append('\n')
+        sb.append("wireguard: running=").append(WireGuardService.running)
+            .append(" lastError=").append(WireGuardService.lastError.ifEmpty { "-" }).append('\n')
+
+        val ctx = appCtx
+        if (ctx != null) {
+            sb.append("firewall: ").append(FirewallManager.summaryText(ctx)).append('\n')
+            sb.append("tracker: screenActive=").append(ForegroundAppTracker.isScreenActive)
+                .append(" usageAccess=").append(ForegroundAppTracker.hasUsageAccess(ctx))
+                .append(" fgPkg=").append(ForegroundAppTracker.currentForegroundPkg ?: "-")
+                .append(" fgUid=").append(ForegroundAppTracker.currentForegroundUid).append('\n')
+            sb.append("adblock: blocked=").append(AdBlockFilterManager.size())
+                .append(" whitelist=").append(AdBlockFilterManager.whitelistSize()).append('\n')
+        }
+
+        val tail = try {
+            val f = file
+            if (f != null && f.exists()) {
+                synchronized(fileLock) { f.readText() }.lineSequence().toList().takeLast(20).joinToString("\n")
+            } else "(app.log 없음)"
+        } catch (t: Throwable) { "(app.log 오류: ${t.message})" }
+
+        sb.append("\n--- recent errors ---\n").append(extractErrorSummary(tail))
+        sb.append("\n\n--- app.log tail (20) ---\n").append(tail).append('\n')
+        return sb.toString()
     }
 
     fun log(level: String, tag: String, msg: String, t: Throwable? = null) {
@@ -110,7 +211,7 @@ object AppLog {
 
     fun extractErrorSummary(vararg sources: String): String {
         val errKeywords = arrayOf(
-            " E/", " F/", "실패", "오류", "중단", "거부", "예외",
+            " E/", " F/", "실패", "오류", "중단", "거부", "세션 예외", "예외:",
             "비정상", "초과", "Exception", "Error", "FATAL",
             "Caused by:", "ECONN", "ETIMEDOUT", "ENOBUFS"
         )
