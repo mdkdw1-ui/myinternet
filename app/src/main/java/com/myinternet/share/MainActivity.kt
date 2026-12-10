@@ -38,7 +38,11 @@ class MainActivity : Activity() {
     private var firewallStatusTv: TextView? = null
     private var swFirewallMain: Switch? = null
     private var btnUsageAccessMain: Button? = null
+    private var btnBatteryOptMain: Button? = null
     private var suppressFwSwitch = false
+    private var promptedBattery = false
+    private var promptedUsage = false
+    private var resumeCheckPending = false
     private var adblockStatusTv: TextView? = null
     private var dnsStatusTv: TextView? = null
 
@@ -84,6 +88,10 @@ class MainActivity : Activity() {
         }
         syncFirewallCard()
         refresh()
+        if (resumeCheckPending) {
+            resumeCheckPending = false
+            uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 300)
+        }
     }
 
     private fun requestNecessaryPermissions() {
@@ -100,7 +108,81 @@ class MainActivity : Activity() {
         val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) {
             requestPermissions(missing.toTypedArray(), 1)
+        } else {
+            uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 350)
         }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1) {
+            uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 350)
+        }
+    }
+
+    private fun checkAndPromptSystemPermissions() {
+        if (isFinishing || isDestroyed) return
+        val needBattery = !ForegroundAppTracker.isBatteryOptimizationIgnored(this) && !promptedBattery
+        val needUsage = !ForegroundAppTracker.hasUsageAccess(this) && !promptedUsage
+        if (!needBattery && !needUsage) return
+
+        val lines = mutableListOf<String>()
+        if (needBattery) {
+            lines += "• 배터리 최적화 제외(제한 없음): 화면이 꺼지거나 대기 중에도 VPN·핫스팟·DNS가 끊기지 않습니다."
+        }
+        if (needUsage) {
+            lines += "• 사용 정보 접근 권한: 백그라운드 차단(실행 중만 허용) 방화벽이 현재 앱을 판별하는 데 필요합니다."
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("필수 시스템 설정 안내")
+            .setMessage(lines.joinToString("\n\n"))
+
+        when {
+            needBattery && needUsage -> {
+                builder.setPositiveButton("배터리 최적화 설정") { _, _ ->
+                    promptedBattery = true
+                    resumeCheckPending = true
+                    ForegroundAppTracker.openBatteryOptimizationSettings(this)
+                }
+                builder.setNeutralButton("사용 정보 권한 설정") { _, _ ->
+                    promptedUsage = true
+                    resumeCheckPending = true
+                    ForegroundAppTracker.openUsageAccessSettings(this)
+                }
+                builder.setNegativeButton("나중에") { _, _ ->
+                    promptedBattery = true
+                    promptedUsage = true
+                }
+            }
+            needBattery -> {
+                builder.setPositiveButton("배터리 최적화 제외 설정") { _, _ ->
+                    promptedBattery = true
+                    ForegroundAppTracker.openBatteryOptimizationSettings(this)
+                }
+                builder.setNegativeButton("나중에") { _, _ ->
+                    promptedBattery = true
+                }
+            }
+            else -> {
+                builder.setPositiveButton("사용 정보 권한 설정") { _, _ ->
+                    promptedUsage = true
+                    ForegroundAppTracker.openUsageAccessSettings(this)
+                }
+                builder.setNegativeButton("나중에") { _, _ ->
+                    promptedUsage = true
+                }
+            }
+        }
+        builder.setOnCancelListener {
+            promptedBattery = true
+            promptedUsage = true
+        }
+        builder.show()
     }
 
     private fun buildPremiumUI() {
@@ -1126,10 +1208,11 @@ class MainActivity : Activity() {
         swFirewallMain?.isChecked = FirewallManager.isEnabled(this)
         suppressFwSwitch = false
         firewallStatusTv?.text = FirewallManager.summaryText(this)
-        val needUsage = FirewallManager.isEnabled(this) &&
-            FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY &&
+        val needUsage = FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY &&
             !ForegroundAppTracker.hasUsageAccess(this)
         btnUsageAccessMain?.visibility = if (needUsage) View.VISIBLE else View.GONE
+        val needBattery = !ForegroundAppTracker.isBatteryOptimizationIgnored(this)
+        btnBatteryOptMain?.visibility = if (needBattery) View.VISIBLE else View.GONE
     }
 
     override fun onDestroy() {
@@ -1205,6 +1288,14 @@ class MainActivity : Activity() {
             setOnClickListener { ForegroundAppTracker.openUsageAccessSettings(this@MainActivity) }
         }
         btnUsageAccessMain = usageBtn
+        val batteryBtn = Button(this).apply {
+            text = "🔋 배터리 최적화 제외 설정 (VPN 끊김 방지)"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#FFF3E0"))
+            setTextColor(Color.parseColor("#E65100"))
+            setOnClickListener { ForegroundAppTracker.openBatteryOptimizationSettings(this@MainActivity) }
+        }
+        btnBatteryOptMain = batteryBtn
         val btnFirewall = Button(this).apply {
             text = "앱별 방화벽 상세 설정 (예외·항상 차단/허용)"
             textSize = 13f
@@ -1218,6 +1309,9 @@ class MainActivity : Activity() {
         fwCard.addView(fwSwitch)
         fwCard.addView(fwStatus)
         fwCard.addView(usageBtn, LinearLayout.LayoutParams(-1, (42 * d).toInt()).apply {
+            setMargins(0, 0, 0, (6 * d).toInt())
+        })
+        fwCard.addView(batteryBtn, LinearLayout.LayoutParams(-1, (42 * d).toInt()).apply {
             setMargins(0, 0, 0, (6 * d).toInt())
         })
         fwCard.addView(btnFirewall, LinearLayout.LayoutParams(-1, (44 * d).toInt()))

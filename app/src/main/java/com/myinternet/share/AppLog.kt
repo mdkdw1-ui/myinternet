@@ -92,7 +92,8 @@ object AppLog {
             sb.append("hev.stats: -\n")
         }
         sb.append("localSocks: ").append(BraveVPNService.localSocksInstance?.diagSummary() ?: "-").append('\n')
-        sb.append("bridge: ").append(BraveVPNService.activeBridge?.diagSummary() ?: "-").append('\n')
+        sb.append("bridge: ").append(BraveVPNService.activeBridge?.diagSummary() ?: "-")
+            .append(" localDnsMap=").append(LocalDnsMap.size()).append('\n')
         sb.append("server: running=").append(ServerService.running)
             .append(" port=").append(ServerService.PORT)
             .append(" clients=").append(ServerService.activeClientCount).append('\n')
@@ -104,6 +105,7 @@ object AppLog {
             sb.append("firewall: ").append(FirewallManager.summaryText(ctx)).append('\n')
             sb.append("tracker: screenActive=").append(ForegroundAppTracker.isScreenActive)
                 .append(" usageAccess=").append(ForegroundAppTracker.hasUsageAccess(ctx))
+                .append(" batteryOptIgnored=").append(ForegroundAppTracker.isBatteryOptimizationIgnored(ctx))
                 .append(" fgPkg=").append(ForegroundAppTracker.currentForegroundPkg ?: "-")
                 .append(" fgUid=").append(ForegroundAppTracker.currentForegroundUid).append('\n')
             sb.append("adblock: blocked=").append(AdBlockFilterManager.size())

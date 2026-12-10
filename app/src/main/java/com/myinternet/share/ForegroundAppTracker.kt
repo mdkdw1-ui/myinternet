@@ -122,6 +122,30 @@ object ForegroundAppTracker {
         }
     }
 
+    fun isBatteryOptimizationIgnored(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return try {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    fun openBatteryOptimizationSettings(activity: Activity) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:" + activity.packageName)
+            }
+            activity.startActivity(i)
+        } catch (_: Throwable) {
+            try {
+                activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {}
+        }
+    }
+
     fun tick(ctx: Context, force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastPollAt < 250L) return

@@ -281,12 +281,21 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
-        if (isVirtualTunnelIp(host)) { reply(o, 5); return }
+        var targetHost = host
+        if (isVirtualTunnelIp(targetHost)) {
+            val mapped = LocalDnsMap.resolveDomain(targetHost)
+            if (mapped != null) {
+                targetHost = mapped
+            } else {
+                reply(o, 5)
+                return
+            }
+        }
 
         try {
             if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
-                if (AdBlockFilterManager.isBlocked(host)) {
-                    AppLog.i("srv", "광고 TCP 차단: $host:$dport")
+                if (AdBlockFilterManager.isBlocked(targetHost)) {
+                    AppLog.i("srv", "광고 TCP 차단: $targetHost:$dport")
                     reply(o, 2)
                     return
                 }
@@ -297,7 +306,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         var err: Exception? = null
         val startTime = System.currentTimeMillis()
         try {
-            val addrs = resolve(host)
+            val addrs = resolve(targetHost)
             val v4Only = addrs.filterIsInstance<Inet4Address>()
             val targets = if (v4Only.isNotEmpty()) v4Only.take(3) else addrs.take(3)
 
@@ -323,8 +332,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
         val rs = r
         if (rs == null) {
-            recordEvent("CONNECT 실패 $host:$dport ${err?.javaClass?.simpleName}")
-            AppLog.e("srv", "CONNECT 실패 $host:$dport ${err?.javaClass?.simpleName}")
+            recordEvent("CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
+            AppLog.e("srv", "CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
             reply(o, 5)
             return
         }
@@ -386,10 +395,14 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         val us = DatagramSocket(0)
         activeUdp.incrementAndGet()
         activeDatagrams.add(us)
-        try { us.soTimeout = 30000 } catch (_: Exception) {}
-        try { c.soTimeout = 30000 } catch (_: Exception) {}
+        try { us.soTimeout = 15000 } catch (_: Exception) {}
+        try { c.soTimeout = 15000 } catch (_: Exception) {}
 
-        val bnd = if (c.localAddress is Inet4Address) ByteArray(4) else ByteArray(16)
+        val rawLocal = c.localAddress.address
+        val bnd = if (rawLocal.size == 16 &&
+            rawLocal.sliceArray(0..9).all { it.toInt() == 0 } &&
+            rawLocal[10] == 0xFF.toByte() && rawLocal[11] == 0xFF.toByte()
+        ) rawLocal.sliceArray(12..15) else rawLocal
         val rep = ByteArrayOutputStream()
         rep.write(byteArrayOf(5, 0, 0, if (bnd.size == 4) 1 else 4))
         rep.write(bnd)
@@ -413,7 +426,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         us.receive(p)
                         lastActive.set(System.currentTimeMillis())
                     } catch (_: SocketTimeoutException) {
-                        if (System.currentTimeMillis() - lastActive.get() > 60000) break
+                        if (System.currentTimeMillis() - lastActive.get() > 25000) break
                         continue
                     }
 
@@ -430,8 +443,19 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                                 if (idx + 6 > end) continue
                                 val a = buf.copyOfRange(idx, idx + 4)
                                 idx += 4
-                                if (isVirtualTunnelBytes(a)) continue
-                                InetAddress.getByAddress(a)
+                                if (isVirtualTunnelBytes(a)) {
+                                    val mapped = LocalDnsMap.resolveDomainBytes(a) ?: continue
+                                    try {
+                                        if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED) &&
+                                            AdBlockFilterManager.isBlocked(mapped)) {
+                                            AppLog.i("srv", "광고 UDP 차단: $mapped")
+                                            continue
+                                        }
+                                    } catch (_: Throwable) {}
+                                    try { resolve(mapped).first() } catch (_: Exception) { continue }
+                                } else {
+                                    InetAddress.getByAddress(a)
+                                }
                             }
                             4 -> {
                                 if (idx + 18 > end) continue
@@ -493,7 +517,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 try {
                     if (i.read() < 0) break
                 } catch (_: SocketTimeoutException) {
-                    if (us.isClosed || System.currentTimeMillis() - lastActive.get() > 65000) break
+                    if (us.isClosed || System.currentTimeMillis() - lastActive.get() > 30000) break
                 }
             }
         } catch (_: Exception) {

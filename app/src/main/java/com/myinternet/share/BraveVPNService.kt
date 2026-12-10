@@ -117,6 +117,7 @@ class BraveVPNService : VpnService() {
 
     private fun startTunnel(host: String, mode: String) {
         stopTunnel()
+        LocalDnsMap.reset()
         try {
             System.setProperty("java.io.tmpdir", filesDir.absolutePath)
             Class.forName("hev.htproxy.TProxyService")
@@ -127,11 +128,11 @@ class BraveVPNService : VpnService() {
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
 
-            val useBridge = FirewallManager.isEnabled(this) &&
-                (mode == "local" || FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY)
+            val useBridge = (mode == "local") || (FirewallManager.isEnabled(this) &&
+                FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY)
 
             if (useBridge) {
-                // 동적 백그라운드 차단/로컬 보호 모드에서는 본 앱만 제외하고 모든 앱을 TunFirewallBridge로 필터링
+                // 로컬 보호/동적 백그라운드 차단 모드에서는 본 앱만 제외하고 모든 앱을 TunFirewallBridge로 필터링
                 builder.addDisallowedApplication(packageName)
             } else {
                 // 핫스팟 클라이언트 정적 모드(항상 차단/허용)에서는 VpnService.Builder로 적용
@@ -176,7 +177,7 @@ class BraveVPNService : VpnService() {
             }
 
             val hevTunFd = if (useBridge) {
-                val bridge = TunFirewallBridge(applicationContext, fd)
+                val bridge = TunFirewallBridge(applicationContext, fd, useLocalDnsMap = (mode == "local"))
                 bridge.start()
                 tunBridge = bridge
                 activeBridge = bridge
@@ -190,7 +191,7 @@ class BraveVPNService : VpnService() {
             val cfg = File(filesDir, "hev.yml")
             val udpMode = if (mode == "tcp") "tcp" else "udp"
 
-            // mapdns는 항상 유지해야 광고 차단(ATYP=3 도메인 전달)과 DNS 토글이 즉시 전환됨
+            // mapdns는 원격 클라이언트 모드에서 ATYP=3 도메인 전달용으로 유지 (로컬 모드는 TunFirewallBridge LocalDnsMap이 직접 응답)
             val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 20000"
 
             cfg.writeText(
@@ -208,7 +209,7 @@ class BraveVPNService : VpnService() {
                 misc:
                   log-file: ${logFile.absolutePath}
                   log-level: warn
-                  read-write-timeout: 300000
+                  read-write-timeout: 60000
                 """.trimIndent() + "\n"
             )
 
@@ -287,6 +288,7 @@ class BraveVPNService : VpnService() {
         try { localSocks?.stop() } catch (_: Throwable) {}
         localSocks = null
         localSocksInstance = null
+        LocalDnsMap.reset()
     }
 
     override fun onRevoke() {
