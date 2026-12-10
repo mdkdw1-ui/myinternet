@@ -27,11 +27,12 @@ object Socks5Test {
         var s: Socket? = null
         return try {
             val factory = ctx?.let { getWifiSocketFactory(it) }
-            s = if (factory != null) factory.createSocket() else Socket()
-            s.connect(InetSocketAddress(host, port), 5000)
-            s.soTimeout = 5000
-            val o = s.getOutputStream()
-            val i = DataInputStream(s.getInputStream())
+            val sock: Socket = factory?.createSocket() ?: Socket()
+            s = sock
+            sock.connect(InetSocketAddress(host, port), 5000)
+            sock.soTimeout = 5000
+            val o = sock.getOutputStream()
+            val i = DataInputStream(sock.getInputStream())
             o.write(byteArrayOf(5, 1, 0))
             o.flush()
             val r = ByteArray(2)
@@ -58,11 +59,12 @@ object Socks5Test {
         var ds: DatagramSocket? = null
         return try {
             val factory = ctx?.let { getWifiSocketFactory(it) }
-            s = if (factory != null) factory.createSocket() else Socket()
-            s.connect(InetSocketAddress(host, port), 5000)
-            s.soTimeout = 5000
-            val o = s.getOutputStream()
-            val i = DataInputStream(s.getInputStream())
+            val sock: Socket = factory?.createSocket() ?: Socket()
+            s = sock
+            sock.connect(InetSocketAddress(host, port), 5000)
+            sock.soTimeout = 5000
+            val o = sock.getOutputStream()
+            val i = DataInputStream(sock.getInputStream())
             o.write(byteArrayOf(5, 1, 0))
             o.flush()
             val r = ByteArray(2)

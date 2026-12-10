@@ -26,6 +26,14 @@ class FirewallActivity : Activity() {
 
     private enum class FilterTab { ALL, USER, SYSTEM, SELECTED }
 
+    private class Holder(
+        val icon: ImageView,
+        val title: TextView,
+        val sub: TextView,
+        val stateLabel: TextView,
+        val sw: Switch
+    )
+
     private lateinit var swEnable: Switch
     private lateinit var swWg: Switch
     private lateinit var btnModeBlacklist: Button
@@ -367,14 +375,6 @@ class FirewallActivity : Activity() {
     }
 
     private inner class AppListAdapter : BaseAdapter() {
-        private class Holder(
-            val icon: ImageView,
-            val title: TextView,
-            val sub: TextView,
-            val stateLabel: TextView,
-            val sw: Switch
-        )
-
         override fun getCount(): Int = filteredApps.size
         override fun getItem(position: Int): AppEntry = filteredApps[position]
         override fun getItemId(position: Int): Long = position.toLong()
