@@ -230,17 +230,21 @@ object AppLog {
             "비정상", "초과", "Exception", "Error", "FATAL",
             "Caused by:", "ECONN", "ETIMEDOUT", "ENOBUFS"
         )
-        val out = ArrayList<String>()
+        val out = LinkedHashMap<String, String>()
         for (src in sources) {
             for (line in src.lineSequence()) {
                 val t = line.trim()
                 if (t.isEmpty() || isNoiseLine(t)) continue
                 if (t == "(없음)" || t == "(핵심 로그 또는 에러 없음)") continue
                 val isErr = t.startsWith("E/") || errKeywords.any { t.contains(it) }
-                if (isErr) out.add(t)
+                if (isErr) {
+                    val sig = t.substringAfter(": ", t)
+                    out[sig] = t
+                }
             }
         }
-        return if (out.isEmpty()) "(최근 오류 없음)" else out.distinct().takeLast(80).joinToString("\n")
+        val values = out.values.toList()
+        return if (values.isEmpty()) "(최근 오류 없음)" else values.takeLast(80).joinToString("\n")
     }
 
     fun readCrashBuffer(): String = runCmdWithTimeout(arrayOf("logcat", "-d", "-b", "crash", "-v", "time", "-t", "200"))

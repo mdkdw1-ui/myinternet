@@ -22,6 +22,9 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     private val dohLimit = java.util.concurrent.Semaphore(10)
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
+    private val dnsStripes = Array(64) { Any() }
+    private val negDnsCache = ConcurrentHashMap<String, Long>()
+    private val errLogThrottle = ConcurrentHashMap<String, Long>()
     @Volatile private var running = false
     @Volatile private var dohFailCount = 0
     @Volatile private var dohCooldownUntil = 0L
@@ -63,6 +66,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         synchronized(dnsCache) {
             dnsCache.clear()
         }
+        negDnsCache.clear()
+        errLogThrottle.clear()
         dohFailCount = 0
         dohCooldownUntil = 0L
     }
@@ -266,18 +271,45 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 return cached.addrs
             }
         }
-        val dohAddrs = if (useDoh) resolveViaDoh(host) else emptyList()
-        val list = if (dohAddrs.isNotEmpty()) {
-            dohAddrs
-        } else {
-            InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
+        val negUntil = negDnsCache[cacheKey]
+        if (negUntil != null && negUntil > now) {
+            throw UnknownHostException(host)
         }
-        if (list.isNotEmpty()) {
+
+        val lock = dnsStripes[(cacheKey.hashCode() and 0x7FFFFFFF) % dnsStripes.size]
+        synchronized(lock) {
+            val now2 = System.currentTimeMillis()
             synchronized(dnsCache) {
-                dnsCache[cacheKey] = DnsEntry(list, now + 300_000L)
+                val cached = dnsCache[cacheKey]
+                if (cached != null && cached.expiresAt > now2) {
+                    return cached.addrs
+                }
             }
+            val neg2 = negDnsCache[cacheKey]
+            if (neg2 != null && neg2 > now2) {
+                throw UnknownHostException(host)
+            }
+
+            val dohAddrs = if (useDoh) resolveViaDoh(host) else emptyList()
+            val list = try {
+                if (dohAddrs.isNotEmpty()) {
+                    dohAddrs
+                } else {
+                    InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
+                }
+            } catch (e: UnknownHostException) {
+                negDnsCache[cacheKey] = System.currentTimeMillis() + 10_000L
+                if (negDnsCache.size > 1000) negDnsCache.clear()
+                throw e
+            }
+            if (list.isNotEmpty()) {
+                negDnsCache.remove(cacheKey)
+                synchronized(dnsCache) {
+                    dnsCache[cacheKey] = DnsEntry(list, System.currentTimeMillis() + 300_000L)
+                }
+            }
+            return list
         }
-        return list
     }
 
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
@@ -332,8 +364,15 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
         val rs = r
         if (rs == null) {
-            recordEvent("CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
-            AppLog.e("srv", "CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
+            val errKey = "$targetHost:$dport:${err?.javaClass?.simpleName}"
+            val nowErr = System.currentTimeMillis()
+            val lastErrLog = errLogThrottle[errKey] ?: 0L
+            if (nowErr - lastErrLog > 15_000L) {
+                errLogThrottle[errKey] = nowErr
+                if (errLogThrottle.size > 500) errLogThrottle.clear()
+                recordEvent("CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
+                AppLog.e("srv", "CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
+            }
             reply(o, 5)
             return
         }

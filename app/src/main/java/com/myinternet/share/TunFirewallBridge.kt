@@ -34,20 +34,24 @@ object LocalDnsMap {
         val d = domain.trim().lowercase().trimEnd('.')
         var ipInt = domainToIp[d]
         if (ipInt == null) {
-            if (ipToDomain.size > 32768) reset()
-            val n = (seq.getAndIncrement() and 0x003FFFFD) + 1
-            val candidate = BASE_NET or n
-            val prev = domainToIp.putIfAbsent(d, candidate)
-            ipInt = prev ?: candidate
-            if (prev == null) {
-                ipToDomain[ipInt] = d
+            synchronized(this) {
+                ipInt = domainToIp[d]
+                if (ipInt == null) {
+                    if (ipToDomain.size > 100_000) reset()
+                    val n = ((seq.getAndIncrement() and 0x000FFFFF) shl 1) or 1
+                    val candidate = BASE_NET or n
+                    domainToIp[d] = candidate
+                    ipToDomain[candidate] = d
+                    ipInt = candidate
+                }
             }
         }
+        val v = ipInt!!
         return byteArrayOf(
-            ((ipInt ushr 24) and 0xFF).toByte(),
-            ((ipInt ushr 16) and 0xFF).toByte(),
-            ((ipInt ushr 8) and 0xFF).toByte(),
-            (ipInt and 0xFF).toByte()
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
         )
     }
 
