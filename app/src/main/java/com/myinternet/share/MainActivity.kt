@@ -45,6 +45,10 @@ class MainActivity : Activity() {
     private var resumeCheckPending = false
     private var adblockStatusTv: TextView? = null
     private var dnsStatusTv: TextView? = null
+    private var swUpstreamMain: Switch? = null
+    private var upstreamStatusTv: TextView? = null
+    private var upstreamHostEt: EditText? = null
+    private var suppressUpstreamSwitch = false
 
     private var lastQr = ""
     private var isConnecting = false
@@ -1213,6 +1217,22 @@ class MainActivity : Activity() {
         btnUsageAccessMain?.visibility = if (needUsage) View.VISIBLE else View.GONE
         val needBattery = !ForegroundAppTracker.isBatteryOptimizationIgnored(this)
         btnBatteryOptMain?.visibility = if (needBattery) View.VISIBLE else View.GONE
+        syncUpstreamCard()
+    }
+
+    private fun syncUpstreamCard() {
+        suppressUpstreamSwitch = true
+        swUpstreamMain?.isChecked = UpstreamProxyManager.isEnabled(this)
+        suppressUpstreamSwitch = false
+        val on = UpstreamProxyManager.isEnabled(this)
+        upstreamStatusTv?.text = if (on) {
+            "현재: ON · ${UpstreamProxyManager.getEndpointText(this)} 경유 (VPN 루프 자동 제외)"
+        } else {
+            "현재: OFF · 한국 일반/WireGuard 사용 시 꺼둠"
+        }
+        upstreamStatusTv?.setTextColor(
+            Color.parseColor(if (on) "#00695C" else "#666666")
+        )
     }
 
     override fun onDestroy() {
@@ -1322,6 +1342,8 @@ class MainActivity : Activity() {
             "토글 ON 시 암호화 DoH DNS 사용, OFF 시 일반 시스템 DNS (서버 무관 즉시 적용)", FeatureFlags.DNS_ENABLED))
         root.addView(buildToggleCard(d, "🚫 광고 차단 (AdGuard)",
             "광고/추적 도메인 차단 (서버 ON/OFF 무관 무중단 즉시 적용)", FeatureFlags.ADBLOCK_ENABLED))
+        root.addView(buildUpstreamProxyCard(d), LinearLayout.LayoutParams(-1, -2)
+            .apply { setMargins(4, (8 * d).toInt(), 4, 0) })
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1363,15 +1385,121 @@ class MainActivity : Activity() {
 
         val hint = TextView(this).apply {
             text = "✅ 서버 실행 여부와 관계없이 동작합니다\n" +
-                   "  · 이 폰 보호 VPN: 서버 없이 방화벽·광고차단·DoH DNS 독립 적용\n" +
-                   "  · 광고 차단 / DNS 보호: 토글 변경 시 연결 끊김 없이 즉시 전환\n" +
-                   "  · 방화벽 규칙: 활성 VPN 또는 WireGuard에 자동 재적용"
+                   "  · 한국 일반: WireGuard OFF + 외부 프록시 OFF\n" +
+                   "  · 한국 IP 변경: WireGuard만 ON (프록시 OFF)\n" +
+                   "  · 중국 사용: v2rayNG/NekoBox 프록시(10808) ON + 외부 프록시 ON"
             textSize = 10f
             setTextColor(Color.parseColor("#2E7D32"))
             setPadding(4, (8 * d).toInt(), 4, 0)
             setLineSpacing(0f, 1.3f)
         }
         root.addView(hint)
+    }
+
+    private fun buildUpstreamProxyCard(d: Float): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.WHITE)
+        }
+        val sw = Switch(this).apply {
+            text = "🌏 외부 프록시 우회 (중국 · v2rayNG / NekoBox)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            isChecked = UpstreamProxyManager.isEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (suppressUpstreamSwitch) return@setOnCheckedChangeListener
+                val raw = upstreamHostEt?.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty()) UpstreamProxyManager.setEndpoint(this@MainActivity, raw)
+                UpstreamProxyManager.setEnabled(this@MainActivity, isChecked)
+                ServerService.serverInstance?.clearDnsCache()
+                BraveVPNService.localSocksInstance?.clearDnsCache()
+                syncUpstreamCard()
+                if (BraveVPNService.running) {
+                    reapplyFirewallIfActive()
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "외부 프록시 우회 ${if (isChecked) "ON" else "OFF"} 즉시 적용됨",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+        swUpstreamMain = sw
+
+        val statusTv = TextView(this).apply {
+            textSize = 12f
+            setPadding(0, (4 * d).toInt(), 0, (6 * d).toInt())
+        }
+        upstreamStatusTv = statusTv
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val et = EditText(this).apply {
+            hint = "127.0.0.1:10808"
+            inputType = InputType.TYPE_CLASS_TEXT
+            textSize = 13f
+            setText(UpstreamProxyManager.getEndpointText(this@MainActivity))
+            setBackgroundColor(Color.parseColor("#F5F7FA"))
+            setPadding((10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt())
+        }
+        upstreamHostEt = et
+
+        val testBtn = Button(this).apply {
+            text = "저장/테스트"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#00695C"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                val raw = et.text.toString().trim()
+                if (!UpstreamProxyManager.setEndpoint(this@MainActivity, raw)) {
+                    Toast.makeText(this@MainActivity, "형식 오류 (예: 127.0.0.1:10808)", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                et.setText(UpstreamProxyManager.getEndpointText(this@MainActivity))
+                syncUpstreamCard()
+                val h = UpstreamProxyManager.getHost(this@MainActivity)
+                val p = UpstreamProxyManager.getPort(this@MainActivity)
+                Toast.makeText(this@MainActivity, "연결 테스트 중...", Toast.LENGTH_SHORT).show()
+                thread(isDaemon = true) {
+                    val res = UpstreamProxyManager.testConnection(h, p)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("외부 SOCKS5 연결 테스트")
+                                .setMessage(res)
+                                .setPositiveButton("확인", null)
+                                .show()
+                        }
+                    }
+                }
+                if (UpstreamProxyManager.isEnabled(this@MainActivity) && BraveVPNService.running) {
+                    reapplyFirewallIfActive()
+                }
+            }
+        }
+
+        row.addView(et, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            setMargins(0, 0, (8 * d).toInt(), 0)
+        })
+        row.addView(testBtn, LinearLayout.LayoutParams(-2, (40 * d).toInt()))
+
+        val descTv = TextView(this).apply {
+            text = "중국에서는 v2rayNG/NekoBox를 프록시 모드(10808)로 켜고 이 스위치를 ON 하세요. WireGuard는 끄세요."
+            textSize = 11f
+            setTextColor(Color.parseColor("#777777"))
+            setPadding(0, (6 * d).toInt(), 0, 0)
+        }
+
+        card.addView(sw)
+        card.addView(statusTv)
+        card.addView(row)
+        card.addView(descTv)
+        syncUpstreamCard()
+        return card
     }
 
     private fun buildToggleCard(d: Float, title: String, desc: String, key: String): LinearLayout {

@@ -110,6 +110,7 @@ object AppLog {
                 .append(" fgUid=").append(ForegroundAppTracker.currentForegroundUid).append('\n')
             sb.append("adblock: blocked=").append(AdBlockFilterManager.size())
                 .append(" whitelist=").append(AdBlockFilterManager.whitelistSize()).append('\n')
+            sb.append("upstream: ").append(UpstreamProxyManager.summaryText(ctx)).append('\n')
         }
 
         val hevTail = if (ctx != null) {

@@ -312,6 +312,69 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         }
     }
 
+    private fun connectViaUpstream(upHost: String, upPort: Int, targetHost: String, dport: Int): Socket {
+        if ((upHost == "127.0.0.1" || upHost == "localhost" || upHost == "0.0.0.0") && upPort == boundPort) {
+            throw IllegalStateException("업스트림 포트($upPort)가 자기 자신과 충돌합니다")
+        }
+        val s = Socket()
+        try {
+            s.tcpNoDelay = true
+            s.keepAlive = true
+            s.connect(InetSocketAddress(upHost, upPort), 5000)
+            s.soTimeout = 10_000
+            val ui = DataInputStream(s.getInputStream())
+            val uo = s.getOutputStream()
+
+            uo.write(byteArrayOf(5, 1, 0))
+            uo.flush()
+            val ver = ui.readUnsignedByte()
+            val method = ui.readUnsignedByte()
+            if (ver != 5 || method != 0) {
+                throw Exception("업스트림 인증 실패($ver,$method)")
+            }
+
+            val req = ByteArrayOutputStream()
+            req.write(5)
+            req.write(1)
+            req.write(0)
+            if (isIpLiteral(targetHost)) {
+                val ab = InetAddress.getByName(targetHost).address
+                req.write(if (ab.size == 4) 1 else 4)
+                req.write(ab)
+            } else {
+                val hb = targetHost.toByteArray(Charsets.UTF_8)
+                if (hb.isEmpty() || hb.size > 255) throw Exception("호스트 길이 초과")
+                req.write(3)
+                req.write(hb.size)
+                req.write(hb)
+            }
+            req.write(dport ushr 8)
+            req.write(dport and 255)
+            uo.write(req.toByteArray())
+            uo.flush()
+
+            val rv = ui.readUnsignedByte()
+            val rr = ui.readUnsignedByte()
+            ui.readUnsignedByte()
+            val ratyp = ui.readUnsignedByte()
+            when (ratyp) {
+                1 -> ui.readFully(ByteArray(4))
+                4 -> ui.readFully(ByteArray(16))
+                3 -> ui.readFully(ByteArray(ui.readUnsignedByte()))
+                else -> throw Exception("잘못된 업스트림 ATYP=$ratyp")
+            }
+            ui.readUnsignedShort()
+            if (rv != 5 || rr != 0) {
+                throw Exception("업스트림 CONNECT 거부($rr)")
+            }
+            s.soTimeout = 90_000
+            return s
+        } catch (e: Exception) {
+            try { s.close() } catch (_: Exception) {}
+            throw e
+        }
+    }
+
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
         var targetHost = host
         if (isVirtualTunnelIp(targetHost)) {
@@ -334,44 +397,61 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             }
         } catch (_: Throwable) {}
 
+        val useUpstream = try {
+            UpstreamProxyManager.isEnabled(App.instance)
+        } catch (_: Throwable) {
+            false
+        }
+
         var r: Socket? = null
         var err: Exception? = null
         val startTime = System.currentTimeMillis()
-        try {
-            val addrs = resolve(targetHost)
-            val v4Only = addrs.filterIsInstance<Inet4Address>()
-            val targets = if (v4Only.isNotEmpty()) v4Only.take(3) else addrs.take(3)
-
-            for (a in targets) {
-                if (!running || System.currentTimeMillis() - startTime > 10000) {
-                    err = Exception("전체 타임아웃 10초 초과")
-                    break
-                }
-                val s = Socket()
-                try {
-                    s.tcpNoDelay = true
-                    s.keepAlive = true
-                    s.connect(InetSocketAddress(a, dport), 4000)
-                    s.soTimeout = 90_000
-                    r = s
-                    break
-                } catch (e: Exception) {
-                    err = e
-                    try { s.close() } catch (_: Exception) {}
-                }
+        if (useUpstream) {
+            val upHost = UpstreamProxyManager.getHost(App.instance)
+            val upPort = UpstreamProxyManager.getPort(App.instance)
+            try {
+                r = connectViaUpstream(upHost, upPort, targetHost, dport)
+            } catch (e: Exception) {
+                err = e
             }
-        } catch (e: Exception) { err = e }
+        } else {
+            try {
+                val addrs = resolve(targetHost)
+                val v4Only = addrs.filterIsInstance<Inet4Address>()
+                val targets = if (v4Only.isNotEmpty()) v4Only.take(3) else addrs.take(3)
+
+                for (a in targets) {
+                    if (!running || System.currentTimeMillis() - startTime > 10000) {
+                        err = Exception("전체 타임아웃 10초 초과")
+                        break
+                    }
+                    val s = Socket()
+                    try {
+                        s.tcpNoDelay = true
+                        s.keepAlive = true
+                        s.connect(InetSocketAddress(a, dport), 4000)
+                        s.soTimeout = 90_000
+                        r = s
+                        break
+                    } catch (e: Exception) {
+                        err = e
+                        try { s.close() } catch (_: Exception) {}
+                    }
+                }
+            } catch (e: Exception) { err = e }
+        }
 
         val rs = r
         if (rs == null) {
-            val errKey = "$targetHost:$dport:${err?.javaClass?.simpleName}"
+            val errKey = "$useUpstream:$targetHost:$dport:${err?.javaClass?.simpleName}"
             val nowErr = System.currentTimeMillis()
             val lastErrLog = errLogThrottle[errKey] ?: 0L
             if (nowErr - lastErrLog > 15_000L) {
                 errLogThrottle[errKey] = nowErr
                 if (errLogThrottle.size > 500) errLogThrottle.clear()
-                recordEvent("CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
-                AppLog.e("srv", "CONNECT 실패 $targetHost:$dport ${err?.javaClass?.simpleName}")
+                val tagPrefix = if (useUpstream) "업스트림 CONNECT 실패" else "CONNECT 실패"
+                recordEvent("$tagPrefix $targetHost:$dport ${err?.message ?: err?.javaClass?.simpleName}")
+                AppLog.e("srv", "$tagPrefix $targetHost:$dport ${err?.message ?: err?.javaClass?.simpleName}")
             }
             reply(o, 5)
             return
@@ -431,6 +511,17 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
+        val useUpstream = try {
+            UpstreamProxyManager.isEnabled(App.instance)
+        } catch (_: Throwable) {
+            false
+        }
+        if (useUpstream) {
+            val upHost = UpstreamProxyManager.getHost(App.instance)
+            val upPort = UpstreamProxyManager.getPort(App.instance)
+            udpAssociateViaUpstream(c, i, o, upHost, upPort)
+            return
+        }
         val us = DatagramSocket(0)
         activeUdp.incrementAndGet()
         activeDatagrams.add(us)
@@ -564,6 +655,263 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             activeUdp.decrementAndGet()
             activeDatagrams.remove(us)
             try { us.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun udpAssociateViaUpstream(
+        c: Socket,
+        i: InputStream,
+        o: OutputStream,
+        upHost: String,
+        upPort: Int
+    ) {
+        if ((upHost == "127.0.0.1" || upHost == "localhost" || upHost == "0.0.0.0") && upPort == boundPort) {
+            recordEvent("업스트림 UDP 자기참조 차단: $upHost:$upPort")
+            reply(o, 5)
+            return
+        }
+        var uc: Socket? = null
+        try {
+            val sock = Socket()
+            sock.tcpNoDelay = true
+            sock.keepAlive = true
+            sock.connect(InetSocketAddress(upHost, upPort), 4000)
+            sock.soTimeout = 15_000
+            uc = sock
+
+            val ui = DataInputStream(sock.getInputStream())
+            val uo = sock.getOutputStream()
+            uo.write(byteArrayOf(5, 1, 0))
+            uo.flush()
+            val ver = ui.readUnsignedByte()
+            val method = ui.readUnsignedByte()
+            if (ver != 5 || method != 0) {
+                throw Exception("업스트림 인증 실패($ver,$method)")
+            }
+
+            uo.write(byteArrayOf(5, 3, 0, 1, 0, 0, 0, 0, 0, 0))
+            uo.flush()
+            val rv = ui.readUnsignedByte()
+            val rr = ui.readUnsignedByte()
+            ui.readUnsignedByte()
+            val ratyp = ui.readUnsignedByte()
+            val rbndBytes = when (ratyp) {
+                1 -> ByteArray(4).also { ui.readFully(it) }
+                4 -> ByteArray(16).also { ui.readFully(it) }
+                3 -> ByteArray(ui.readUnsignedByte()).also { ui.readFully(it) }
+                else -> throw Exception("잘못된 업스트림 BND ATYP=$ratyp")
+            }
+            val rbndPort = ui.readUnsignedShort()
+            if (rv != 5 || rr != 0 || rbndPort <= 0) {
+                throw Exception("업스트림 UDP_ASSOCIATE 거부($rr)")
+            }
+            val upRelayAddr = if (ratyp == 3) {
+                InetAddress.getByName(String(rbndBytes, Charsets.UTF_8))
+            } else {
+                val rawAddr = InetAddress.getByAddress(rbndBytes)
+                if (rawAddr.isAnyLocalAddress) InetAddress.getByName(upHost) else rawAddr
+            }
+
+            val us = DatagramSocket(0)
+            val upUs = DatagramSocket(0)
+            activeUdp.incrementAndGet()
+            activeDatagrams.add(us)
+            activeDatagrams.add(upUs)
+            try { us.soTimeout = 15_000 } catch (_: Exception) {}
+            try { upUs.soTimeout = 15_000 } catch (_: Exception) {}
+            try { c.soTimeout = 15_000 } catch (_: Exception) {}
+
+            val rawLocal = c.localAddress.address
+            val bnd = if (rawLocal.size == 16 &&
+                rawLocal.sliceArray(0..9).all { it.toInt() == 0 } &&
+                rawLocal[10] == 0xFF.toByte() && rawLocal[11] == 0xFF.toByte()
+            ) rawLocal.sliceArray(12..15) else rawLocal
+            val rep = ByteArrayOutputStream()
+            rep.write(byteArrayOf(5, 0, 0, if (bnd.size == 4) 1 else 4))
+            rep.write(bnd)
+            rep.write(us.localPort ushr 8)
+            rep.write(us.localPort and 255)
+            o.write(rep.toByteArray())
+            o.flush()
+
+            val clientAddr: InetAddress = c.inetAddress
+            val clientPort = AtomicInteger(-1)
+            val lastActive = AtomicLong(System.currentTimeMillis())
+
+            // 클라이언트 -> 업스트림 SOCKS5 UDP 릴레이
+            thread(isDaemon = true) {
+                val buf = ByteArray(65535 + 260)
+                val p = DatagramPacket(buf, buf.size)
+                val sp = DatagramPacket(buf, 0)
+                try {
+                    while (running && !us.isClosed && !upUs.isClosed) {
+                        p.setData(buf, 0, buf.size)
+                        try {
+                            us.receive(p)
+                            lastActive.set(System.currentTimeMillis())
+                        } catch (_: SocketTimeoutException) {
+                            if (System.currentTimeMillis() - lastActive.get() > 25_000) break
+                            continue
+                        }
+                        val prevPort = clientPort.get()
+                        if (!sameAddress(p.address, clientAddr) || (prevPort != -1 && p.port != prevPort)) continue
+                        if (prevPort == -1) clientPort.set(p.port)
+
+                        val len = p.length
+                        if (len < 10 || buf[2].toInt() != 0) continue
+
+                        var idx = 3
+                        val at = buf[idx++].toInt() and 255
+                        var forwardBuf = buf
+                        var forwardLen = len
+                        when (at) {
+                            1 -> {
+                                if (idx + 6 > len) continue
+                                val a = buf.copyOfRange(idx, idx + 4)
+                                idx += 4
+                                if (isVirtualTunnelBytes(a)) {
+                                    val mapped = LocalDnsMap.resolveDomainBytes(a) ?: continue
+                                    try {
+                                        if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED) &&
+                                            AdBlockFilterManager.isBlocked(mapped)) {
+                                            AppLog.i("srv", "광고 UDP 차단: $mapped")
+                                            continue
+                                        }
+                                    } catch (_: Throwable) {}
+                                    val hb = mapped.toByteArray(Charsets.UTF_8)
+                                    if (hb.isEmpty() || hb.size > 255) continue
+                                    val portHi = buf[idx]
+                                    val portLo = buf[idx + 1]
+                                    val payloadOff = idx + 2
+                                    val payloadLen = len - payloadOff
+                                    val out = ByteArray(4 + 1 + hb.size + 2 + payloadLen)
+                                    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 3
+                                    out[4] = hb.size.toByte()
+                                    System.arraycopy(hb, 0, out, 5, hb.size)
+                                    out[5 + hb.size] = portHi
+                                    out[6 + hb.size] = portLo
+                                    System.arraycopy(buf, payloadOff, out, 7 + hb.size, payloadLen)
+                                    forwardBuf = out
+                                    forwardLen = out.size
+                                }
+                            }
+                            3 -> {
+                                if (idx + 1 > len) continue
+                                val l = buf[idx++].toInt() and 255
+                                if (idx + l + 2 > len) continue
+                                val h = String(buf, idx, l)
+                                try {
+                                    if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED) &&
+                                        AdBlockFilterManager.isBlocked(h)) {
+                                        AppLog.i("srv", "광고 UDP 차단: $h")
+                                        continue
+                                    }
+                                } catch (_: Throwable) {}
+                            }
+                            4 -> {
+                                if (idx + 18 > len) continue
+                            }
+                            else -> continue
+                        }
+                        sp.setData(forwardBuf, 0, forwardLen)
+                        sp.address = upRelayAddr
+                        sp.port = rbndPort
+                        upUs.send(sp)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { us.close() } catch (_: Exception) {}
+                    try { upUs.close() } catch (_: Exception) {}
+                    try { sock.close() } catch (_: Exception) {}
+                    try { c.close() } catch (_: Exception) {}
+                }
+            }
+
+            // 업스트림 -> 클라이언트 SOCKS5 UDP 릴레이
+            thread(isDaemon = true) {
+                val buf = ByteArray(65535 + 260)
+                val p = DatagramPacket(buf, buf.size)
+                val sp = DatagramPacket(buf, 0)
+                try {
+                    while (running && !us.isClosed && !upUs.isClosed) {
+                        p.setData(buf, 0, buf.size)
+                        try {
+                            upUs.receive(p)
+                            lastActive.set(System.currentTimeMillis())
+                        } catch (_: SocketTimeoutException) {
+                            if (System.currentTimeMillis() - lastActive.get() > 25_000) break
+                            continue
+                        }
+                        val cPort = clientPort.get()
+                        if (cPort == -1) continue
+                        val len = p.length
+                        if (len < 10 || buf[2].toInt() != 0) continue
+
+                        var outBuf = buf
+                        var outLen = len
+                        val at = buf[3].toInt() and 255
+                        if (at == 3 && len > 6) {
+                            val l = buf[4].toInt() and 255
+                            if (5 + l + 2 <= len) {
+                                val domain = String(buf, 5, l, Charsets.UTF_8)
+                                val vIp = LocalDnsMap.findIpBytes(domain)
+                                if (vIp != null) {
+                                    val payloadOff = 5 + l + 2
+                                    val payloadLen = len - payloadOff
+                                    val out = ByteArray(4 + 4 + 2 + payloadLen)
+                                    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 1
+                                    System.arraycopy(vIp, 0, out, 4, 4)
+                                    out[8] = buf[5 + l]
+                                    out[9] = buf[6 + l]
+                                    System.arraycopy(buf, payloadOff, out, 10, payloadLen)
+                                    outBuf = out
+                                    outLen = out.size
+                                }
+                            }
+                        }
+                        sp.setData(outBuf, 0, outLen)
+                        sp.address = clientAddr
+                        sp.port = cPort
+                        us.send(sp)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { us.close() } catch (_: Exception) {}
+                    try { upUs.close() } catch (_: Exception) {}
+                    try { sock.close() } catch (_: Exception) {}
+                    try { c.close() } catch (_: Exception) {}
+                }
+            }
+
+            try {
+                while (running && !us.isClosed && !upUs.isClosed) {
+                    try {
+                        if (i.read() < 0) break
+                    } catch (_: SocketTimeoutException) {
+                        if (us.isClosed || upUs.isClosed || System.currentTimeMillis() - lastActive.get() > 30_000) break
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                activeUdp.decrementAndGet()
+                activeDatagrams.remove(us)
+                activeDatagrams.remove(upUs)
+                try { us.close() } catch (_: Exception) {}
+                try { upUs.close() } catch (_: Exception) {}
+                try { sock.close() } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            val errKey = "up-udp:$upHost:$upPort:${e.javaClass.simpleName}"
+            val nowErr = System.currentTimeMillis()
+            val lastErrLog = errLogThrottle[errKey] ?: 0L
+            if (nowErr - lastErrLog > 15_000L) {
+                errLogThrottle[errKey] = nowErr
+                if (errLogThrottle.size > 500) errLogThrottle.clear()
+                recordEvent("업스트림 UDP 실패 $upHost:$upPort ${e.message ?: e.javaClass.simpleName}")
+                AppLog.e("srv", "업스트림 UDP 실패 $upHost:$upPort", e)
+            }
+            try { uc?.close() } catch (_: Exception) {}
+            try { reply(o, 5) } catch (_: Exception) {}
         }
     }
 }

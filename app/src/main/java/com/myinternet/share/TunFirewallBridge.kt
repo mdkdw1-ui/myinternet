@@ -76,6 +76,17 @@ object LocalDnsMap {
         return ipToDomain[ipInt]
     }
 
+    fun findIpBytes(domain: String): ByteArray? {
+        val d = domain.trim().lowercase().trimEnd('.')
+        val v = domainToIp[d] ?: return null
+        return byteArrayOf(
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
+        )
+    }
+
     fun size(): Int = ipToDomain.size
 }
 

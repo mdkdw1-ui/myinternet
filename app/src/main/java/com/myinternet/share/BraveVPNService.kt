@@ -82,6 +82,7 @@ class BraveVPNService : VpnService() {
         if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS(DoH) ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
+        if (UpstreamProxyManager.isEnabled(this)) flags.append("외부프록시 ")
 
         val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
         val n = Notification.Builder(this, "vpn")
@@ -137,6 +138,19 @@ class BraveVPNService : VpnService() {
             } else {
                 // 핫스팟 클라이언트 정적 모드(항상 차단/허용)에서는 VpnService.Builder로 적용
                 FirewallManager.applyToVpnBuilder(this, builder)
+            }
+
+            if (UpstreamProxyManager.isEnabled(this) &&
+                (useBridge || !FirewallManager.isEnabled(this) || FirewallManager.getMode(this) != FirewallManager.Mode.WHITELIST)
+            ) {
+                val bypassPkgs = UpstreamProxyManager.getBypassPackages(this)
+                for (pkg in bypassPkgs) {
+                    if (pkg == packageName) continue
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                    } catch (_: Throwable) {}
+                }
+                AppLog.i("vpn", "외부 프록시 루프 방지 예외 ${bypassPkgs.size}개 앱 적용 (${UpstreamProxyManager.summaryText(this)})")
             }
 
             // 사설 IP(10/172.16-31/192.168) 제외한 공인 IP만 VPN 라우팅
