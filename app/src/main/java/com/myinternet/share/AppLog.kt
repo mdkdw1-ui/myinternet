@@ -99,6 +99,9 @@ object AppLog {
             .append(" clients=").append(ServerService.activeClientCount).append('\n')
         sb.append("wireguard: running=").append(WireGuardService.running)
             .append(" lastError=").append(WireGuardService.lastError.ifEmpty { "-" }).append('\n')
+        sb.append("xray: running=").append(XrayService.running)
+            .append(" profile=").append(XrayService.activeProfileName.ifEmpty { "-" })
+            .append(" lastError=").append(XrayService.lastError.ifEmpty { "-" }).append('\n')
 
         val ctx = appCtx
         if (ctx != null) {

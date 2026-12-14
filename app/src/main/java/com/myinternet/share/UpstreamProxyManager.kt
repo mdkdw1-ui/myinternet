@@ -30,6 +30,28 @@ object UpstreamProxyManager {
         "com.termux"
     )
 
+    private val LAUNCHABLE_PROXY_APPS = arrayOf(
+        "v2rayNG" to "com.v2ray.ang",
+        "v2rayNG (Actinium)" to "com.v2ray.actinium",
+        "NekoBox" to "moe.nb4a",
+        "sing-box" to "io.nekohasekai.sfa",
+        "Hiddify" to "app.hiddify.com",
+        "Clash Meta" to "com.metacubed.clash.meta"
+    )
+
+    fun findInstalledProxyApps(ctx: Context): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        val pm = ctx.packageManager
+        for ((label, pkg) in LAUNCHABLE_PROXY_APPS) {
+            try {
+                if (pm.getLaunchIntentForPackage(pkg) != null) {
+                    out.add(label to pkg)
+                }
+            } catch (_: Throwable) {}
+        }
+        return out
+    }
+
     fun isEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false)
 

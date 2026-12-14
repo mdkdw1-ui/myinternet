@@ -82,7 +82,9 @@ class BraveVPNService : VpnService() {
         if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS(DoH) ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
-        if (UpstreamProxyManager.isEnabled(this)) flags.append("외부프록시 ")
+        if (UpstreamProxyManager.isEnabled(this)) {
+            flags.append(if (XrayService.running) "내장우회 " else "외부프록시 ")
+        }
 
         val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
         val n = Notification.Builder(this, "vpn")
