@@ -119,8 +119,9 @@ class XrayService : Service() {
                         }
                     }
                     when (method.returnType) {
-                        java.lang.Long.TYPE -> 0L
-                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> java.lang.Long.valueOf(0L)
+                        java.lang.Integer.TYPE -> java.lang.Integer.valueOf(0)
+                        java.lang.Boolean.TYPE -> java.lang.Boolean.FALSE
                         else -> null
                     }
                 }
@@ -142,7 +143,11 @@ class XrayService : Service() {
 
                 if (startLoop2 != null) {
                     val p1Type = startLoop2.parameterTypes[1]
-                    val zeroArg: Any = if (p1Type == java.lang.Long.TYPE) 0L else 0
+                    val zeroArg: Any = if (p1Type == java.lang.Long.TYPE) {
+                        java.lang.Long.valueOf(0L)
+                    } else {
+                        java.lang.Integer.valueOf(0)
+                    }
                     startLoop2.invoke(ctrl, configJson, zeroArg)
                 } else if (startLoop1 != null) {
                     startLoop1.invoke(ctrl, configJson)
