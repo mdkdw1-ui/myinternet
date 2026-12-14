@@ -134,6 +134,7 @@ class XrayService : Service() {
                 val ctrl = newCtrlMethod.invoke(null, callbackProxy)
                     ?: throw IllegalStateException("CoreController 생성 실패")
                 controller = ctrl
+                controllerRef = ctrl
 
                 val startLoop2 = ctrl.javaClass.methods.firstOrNull {
                     it.name == "startLoop" && it.parameterTypes.size == 2
@@ -202,6 +203,7 @@ class XrayService : Service() {
                 running = false
                 starting = false
                 controller = null
+                controllerRef = null
                 clearUpstream()
                 stopSelf()
             }
@@ -231,6 +233,7 @@ class XrayService : Service() {
         starting = false
         val c = controller
         controller = null
+        controllerRef = null
         if (c != null) {
             try {
                 c.javaClass.methods.firstOrNull { it.name == "stopLoop" && it.parameterTypes.isEmpty() }?.invoke(c)
@@ -267,5 +270,30 @@ class XrayService : Service() {
         @Volatile var lastError = ""
         @Volatile var activeProfileName = ""
         @Volatile var socksPort = EmbeddedXrayManager.DEFAULT_SOCKS_PORT
+
+        @Volatile private var controllerRef: Any? = null
+        @Volatile private var isRunningMethod: java.lang.reflect.Method? = null
+        @Volatile private var isRunningLookupDone = false
+
+        /**
+         * 코어가 "진짜" 살아 있는지. libv2ray 의 isRunning(getIsRunning) 까지 확인해서,
+         * 비정상 종료 후 running 플래그만 남은 경우를 걸러낸다.
+         */
+        fun isCoreAlive(): Boolean {
+            if (!running) return false
+            val c = controllerRef ?: return false
+            try {
+                if (!isRunningLookupDone) {
+                    isRunningMethod = c.javaClass.methods.firstOrNull {
+                        it.name == "getIsRunning" && it.parameterTypes.isEmpty()
+                    }
+                    isRunningLookupDone = true
+                }
+                val m = isRunningMethod ?: return true
+                return (m.invoke(c) as? Boolean) ?: true
+            } catch (_: Throwable) {
+                return true
+            }
+        }
     }
 }

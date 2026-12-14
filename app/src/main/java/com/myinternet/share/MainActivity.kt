@@ -1245,6 +1245,7 @@ class MainActivity : Activity() {
         }
 
         val btn = btnXrayToggle
+        val alive = XrayService.isCoreAlive()
         when {
             XrayService.starting -> {
                 xrayStatusTv?.text = "◐ 내장 코어 시작 중 (${XrayService.activeProfileName})..."
@@ -1252,10 +1253,16 @@ class MainActivity : Activity() {
                 btn?.text = "내장 우회 시작 중..."
                 btn?.setBackgroundColor(Color.parseColor("#F57C00"))
             }
-            XrayService.running -> {
+            alive -> {
                 xrayStatusTv?.text = "● 내장 우회 실행 중 (127.0.0.1:${XrayService.socksPort} · 자동 연결됨)"
                 xrayStatusTv?.setTextColor(Color.parseColor("#1B5E20"))
                 btn?.text = "⏹ 내장 우회 끄기 (실행 중)"
+                btn?.setBackgroundColor(Color.parseColor("#C62828"))
+            }
+            XrayService.running -> {
+                xrayStatusTv?.text = "✕ 코어 응답 없음 — [내장 우회 끄기] 후 다시 켜세요"
+                xrayStatusTv?.setTextColor(Color.RED)
+                btn?.text = "⏹ 내장 우회 끄기 (정리 필요)"
                 btn?.setBackgroundColor(Color.parseColor("#C62828"))
             }
             XrayService.lastError.isNotEmpty() -> {
@@ -1273,7 +1280,7 @@ class MainActivity : Activity() {
         }
 
         xrayGuardTv?.text = when {
-            BraveVPNService.running && XrayService.running ->
+            BraveVPNService.running && alive ->
                 "🛡️ 이 폰 보호 VPN: ● 켜짐 · 내장 우회를 타고 모든 앱이 나감"
             BraveVPNService.running ->
                 "🛡️ 이 폰 보호 VPN: ● 켜짐 · 우회를 켜면 모든 앱이 적용됨"

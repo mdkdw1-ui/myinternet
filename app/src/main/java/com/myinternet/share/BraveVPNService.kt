@@ -85,7 +85,7 @@ class BraveVPNService : VpnService() {
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
         // 업스트림은 내장 우회(XrayService) 하나뿐이다.
-        if (XrayService.running) flags.append("내장우회 ")
+        if (XrayService.isCoreAlive()) flags.append("내장우회 ")
 
         val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
         val n = Notification.Builder(this, "vpn")
@@ -145,7 +145,7 @@ class BraveVPNService : VpnService() {
 
             // 내장 우회 코어는 이 앱 프로세스 안에서 돌기 때문에, 위에서 이 앱을 VPN 예외로 두면
             // 코어의 서버 연결(및 로컬 SOCKS5)이 터널로 다시 들어가는 루프가 생기지 않는다.
-            if (XrayService.running) {
+            if (XrayService.isCoreAlive()) {
                 AppLog.i("vpn", "내장 우회 루프 방지: 이 앱($packageName)을 VPN 예외로 유지")
             }
 

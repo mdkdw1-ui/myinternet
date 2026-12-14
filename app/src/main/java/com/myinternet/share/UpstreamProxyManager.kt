@@ -66,7 +66,7 @@ object UpstreamProxyManager {
      */
     fun isActive(ctx: Context): Boolean =
         isEnabled(ctx) &&
-            XrayService.running &&
+            XrayService.isCoreAlive() &&
             getHost(ctx) == EmbeddedXrayManager.DEFAULT_SOCKS_HOST &&
             getPort(ctx) == EmbeddedXrayManager.DEFAULT_SOCKS_PORT
 
@@ -81,7 +81,6 @@ object UpstreamProxyManager {
         AppLog.i("upstream", "내장 우회가 꺼져 있어 업스트림 설정 해제 (${getEndpointText(ctx)})")
         return true
     }
-
     /** 내장 우회 주소로 잡힌 업스트림 설정만 해제한다. */
     fun clearOwnEndpoint(ctx: Context) {
         if (getHost(ctx) == DEFAULT_HOST && getPort(ctx) == EmbeddedXrayManager.DEFAULT_SOCKS_PORT) {
