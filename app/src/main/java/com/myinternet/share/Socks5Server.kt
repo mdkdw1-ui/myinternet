@@ -398,7 +398,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         } catch (_: Throwable) {}
 
         val useUpstream = try {
-            UpstreamProxyManager.isEnabled(App.instance)
+            // 내장 우회 코어가 살아 있을 때만 업스트림을 쓴다 (죽은 127.0.0.1:10808 방지)
+            UpstreamProxyManager.isActive(App.instance)
         } catch (_: Throwable) {
             false
         }
@@ -512,7 +513,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
         val useUpstream = try {
-            UpstreamProxyManager.isEnabled(App.instance)
+            // 내장 우회 코어가 살아 있을 때만 업스트림을 쓴다 (죽은 127.0.0.1:10808 방지)
+            UpstreamProxyManager.isActive(App.instance)
         } catch (_: Throwable) {
             false
         }

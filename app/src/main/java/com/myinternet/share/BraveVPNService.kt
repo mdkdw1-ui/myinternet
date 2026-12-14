@@ -40,6 +40,8 @@ class BraveVPNService : VpnService() {
             return START_STICKY
         }
 
+        // 이전 세션/비정상 종료로 업스트림 설정이 남아 있으면 먼저 정리한다.
+        UpstreamProxyManager.disableIfXrayStopped(this)
         lastError = ""
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -82,9 +84,8 @@ class BraveVPNService : VpnService() {
         if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS(DoH) ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
-        if (UpstreamProxyManager.isEnabled(this)) {
-            flags.append(if (XrayService.running) "내장우회 " else "외부프록시 ")
-        }
+        // 업스트림은 내장 우회(XrayService) 하나뿐이다.
+        if (XrayService.running) flags.append("내장우회 ")
 
         val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
         val n = Notification.Builder(this, "vpn")
@@ -142,17 +143,10 @@ class BraveVPNService : VpnService() {
                 FirewallManager.applyToVpnBuilder(this, builder)
             }
 
-            if (UpstreamProxyManager.isEnabled(this) &&
-                (useBridge || !FirewallManager.isEnabled(this) || FirewallManager.getMode(this) != FirewallManager.Mode.WHITELIST)
-            ) {
-                val bypassPkgs = UpstreamProxyManager.getBypassPackages(this)
-                for (pkg in bypassPkgs) {
-                    if (pkg == packageName) continue
-                    try {
-                        builder.addDisallowedApplication(pkg)
-                    } catch (_: Throwable) {}
-                }
-                AppLog.i("vpn", "외부 프록시 루프 방지 예외 ${bypassPkgs.size}개 앱 적용 (${UpstreamProxyManager.summaryText(this)})")
+            // 내장 우회 코어는 이 앱 프로세스 안에서 돌기 때문에, 위에서 이 앱을 VPN 예외로 두면
+            // 코어의 서버 연결(및 로컬 SOCKS5)이 터널로 다시 들어가는 루프가 생기지 않는다.
+            if (XrayService.running) {
+                AppLog.i("vpn", "내장 우회 루프 방지: 이 앱($packageName)을 VPN 예외로 유지")
             }
 
             // 사설 IP(10/172.16-31/192.168) 제외한 공인 IP만 VPN 라우팅

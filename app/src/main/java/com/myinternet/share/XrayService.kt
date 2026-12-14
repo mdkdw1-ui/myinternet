@@ -88,6 +88,7 @@ class XrayService : Service() {
             lastError = t.message ?: "설정 JSON 생성 실패"
             AppLog.e("xray", "설정 생성 실패", t)
             starting = false
+            clearUpstream()
             stopSelf()
             return
         }
@@ -164,6 +165,7 @@ class XrayService : Service() {
                     starting = false
                     running = false
                     stopCore(disableUpstream = false)
+                    clearUpstream()
                     stopSelf()
                     return@thread
                 }
@@ -200,6 +202,7 @@ class XrayService : Service() {
                 running = false
                 starting = false
                 controller = null
+                clearUpstream()
                 stopSelf()
             }
         }
@@ -238,18 +241,18 @@ class XrayService : Service() {
         coreThread?.interrupt()
         coreThread = null
 
-        if (disableUpstream &&
-            UpstreamProxyManager.getHost(this) == EmbeddedXrayManager.DEFAULT_SOCKS_HOST &&
-            UpstreamProxyManager.getPort(this) == socksPort
-        ) {
-            UpstreamProxyManager.setEnabled(this, false)
-            ServerService.serverInstance?.clearDnsCache()
-            BraveVPNService.localSocksInstance?.clearDnsCache()
-            if (BraveVPNService.running) {
-                try {
-                    startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
-                } catch (_: Throwable) {}
-            }
+        if (disableUpstream) clearUpstream()
+    }
+
+    /** 내장 우회 주소로된 업스트림 설정을 해제하고 DNS 캐시를 비운다. */
+    private fun clearUpstream() {
+        UpstreamProxyManager.clearOwnEndpoint(this)
+        ServerService.serverInstance?.clearDnsCache()
+        BraveVPNService.localSocksInstance?.clearDnsCache()
+        if (BraveVPNService.running) {
+            try {
+                startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
+            } catch (_: Throwable) {}
         }
     }
 

@@ -14,6 +14,10 @@ class App : Application() {
             prev?.uncaughtException(th, ex)
         }
         AppLog.i("app", "시작 pid=${android.os.Process.myPid()} ${Build.MANUFACTURER} ${Build.MODEL} SDK=${Build.VERSION.SDK_INT}")
+        // 이전 세션이 남긴 업스트림(내장 우회) 설정을 정리해, 꺼진 127.0.0.1:10808 로 붙지 않게 한다.
+        try {
+            UpstreamProxyManager.disableIfXrayStopped(this)
+        } catch (_: Throwable) {}
     }
 
     companion object {

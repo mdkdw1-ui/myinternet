@@ -1,11 +1,14 @@
 package com.myinternet.share
 
 import android.content.Context
-import java.io.DataInputStream
-import java.io.File
-import java.net.InetSocketAddress
-import java.net.Socket
 
+/**
+ * 내장 우회(XrayService) 전용 업스트림 브리지.
+ *
+ * 이 앱은 외부 프록시 앱(v2rayNG·NekoBox·sing-box 등)을 쓰지 않는다.
+ * 업스트림은 XrayService 가 띄우는 로컬 SOCKS5(기본 127.0.0.1:10808) 하나뿐이며,
+ * 그 코어가 살아 있을 때만([isActive]) 통신이 이 경유지를 쓴다.
+ */
 object UpstreamProxyManager {
     private const val PREFS = "upstream_proxy_prefs"
     private const val KEY_ENABLED = "enabled"
@@ -14,43 +17,6 @@ object UpstreamProxyManager {
 
     const val DEFAULT_HOST = "127.0.0.1"
     const val DEFAULT_PORT = 10808
-
-    private val KNOWN_PROXY_PACKAGES = arrayOf(
-        "com.v2ray.ang",
-        "com.v2ray.actinium",
-        "moe.nb4a",
-        "io.nekohasekai.sfa",
-        "app.hiddify.com",
-        "com.github.kr328.clash",
-        "com.metacubed.clash.meta",
-        "com.matsuri.android",
-        "com.kitsunebi.kitsunebi4android",
-        "org.shadowsocks.android",
-        "com.github.shadowsocks",
-        "com.termux"
-    )
-
-    private val LAUNCHABLE_PROXY_APPS = arrayOf(
-        "v2rayNG" to "com.v2ray.ang",
-        "v2rayNG (Actinium)" to "com.v2ray.actinium",
-        "NekoBox" to "moe.nb4a",
-        "sing-box" to "io.nekohasekai.sfa",
-        "Hiddify" to "app.hiddify.com",
-        "Clash Meta" to "com.metacubed.clash.meta"
-    )
-
-    fun findInstalledProxyApps(ctx: Context): List<Pair<String, String>> {
-        val out = ArrayList<Pair<String, String>>()
-        val pm = ctx.packageManager
-        for ((label, pkg) in LAUNCHABLE_PROXY_APPS) {
-            try {
-                if (pm.getLaunchIntentForPackage(pkg) != null) {
-                    out.add(label to pkg)
-                }
-            } catch (_: Throwable) {}
-        }
-        return out
-    }
 
     fun isEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false)
@@ -94,76 +60,38 @@ object UpstreamProxyManager {
         return true
     }
 
-    fun summaryText(ctx: Context): String {
-        return if (isEnabled(ctx)) "ON (${getHost(ctx)}:${getPort(ctx)})" else "OFF"
+    /**
+     * 내장 우회 코어가 실제로 돌고 있을 때만 업스트림을 쓴다.
+     * (설정만 true 로 남아 죽은 127.0.0.1:10808 에 붙는 것을 막는 안전장치)
+     */
+    fun isActive(ctx: Context): Boolean =
+        isEnabled(ctx) &&
+            XrayService.running &&
+            getHost(ctx) == EmbeddedXrayManager.DEFAULT_SOCKS_HOST &&
+            getPort(ctx) == EmbeddedXrayManager.DEFAULT_SOCKS_PORT
+
+    /**
+     * 앱/서비스 시작 시, 이전 세션이나 비정상 종료로 enabled=true 가 남아 있으면 정리한다.
+     * @return 정리했으면 true
+     */
+    fun disableIfXrayStopped(ctx: Context): Boolean {
+        if (!isEnabled(ctx)) return false
+        if (XrayService.running || XrayService.starting) return false
+        setEnabled(ctx, false)
+        AppLog.i("upstream", "내장 우회가 꺼져 있어 업스트림 설정 해제 (${getEndpointText(ctx)})")
+        return true
     }
 
-    private fun findListeningUidsForPort(port: Int): Set<Int> {
-        val out = HashSet<Int>()
-        val targetHex = String.format("%04X", port)
-        for (path in arrayOf("/proc/net/tcp", "/proc/net/tcp6")) {
-            try {
-                val f = File(path)
-                if (!f.canRead()) continue
-                f.forEachLine { line ->
-                    val cols = line.trim().split(Regex("\\s+"))
-                    if (cols.size >= 8 && cols[3] == "0A") {
-                        val localAddr = cols[1]
-                        val colon = localAddr.lastIndexOf(':')
-                        if (colon > 0 && localAddr.substring(colon + 1).equals(targetHex, ignoreCase = true)) {
-                            cols[7].toIntOrNull()?.let { if (it > 0) out.add(it) }
-                        }
-                    }
-                }
-            } catch (_: Throwable) {}
+    /** 내장 우회 주소로 잡힌 업스트림 설정만 해제한다. */
+    fun clearOwnEndpoint(ctx: Context) {
+        if (getHost(ctx) == DEFAULT_HOST && getPort(ctx) == EmbeddedXrayManager.DEFAULT_SOCKS_PORT) {
+            setEnabled(ctx, false)
         }
-        return out
     }
 
-    fun getBypassPackages(ctx: Context): Set<String> {
-        val out = LinkedHashSet<String>()
-        val pm = ctx.packageManager
-        for (pkg in KNOWN_PROXY_PACKAGES) {
-            if (pkg == ctx.packageName) continue
-            try {
-                pm.getPackageInfo(pkg, 0)
-                out.add(pkg)
-            } catch (_: Throwable) {}
-        }
-        val uids = findListeningUidsForPort(getPort(ctx))
-        for (uid in uids) {
-            try {
-                val pkgs = pm.getPackagesForUid(uid) ?: continue
-                for (p in pkgs) {
-                    if (p != ctx.packageName) out.add(p)
-                }
-            } catch (_: Throwable) {}
-        }
-        return out
-    }
-
-    fun testConnection(host: String, port: Int): String {
-        var s: Socket? = null
-        return try {
-            val sock = Socket()
-            sock.connect(InetSocketAddress(host, port), 2500)
-            sock.soTimeout = 2500
-            s = sock
-            val o = sock.getOutputStream()
-            val i = DataInputStream(sock.getInputStream())
-            o.write(byteArrayOf(5, 1, 0))
-            o.flush()
-            val ver = i.readUnsignedByte()
-            val method = i.readUnsignedByte()
-            if (ver == 5 && method == 0) {
-                "연결 성공 ($host:$port) · SOCKS5 응답 정상"
-            } else {
-                "응답 오류 (ver=$ver method=$method) · 인증 없는 SOCKS5가 필요합니다"
-            }
-        } catch (t: Throwable) {
-            "연결 실패 ($host:$port): ${t.message ?: t.javaClass.simpleName}\n※ v2rayNG / NekoBox / sing-box가 실행 중인지 확인하세요."
-        } finally {
-            try { s?.close() } catch (_: Throwable) {}
-        }
+    fun summaryText(ctx: Context): String = when {
+        isActive(ctx) -> "내장우회 ON (${getEndpointText(ctx)})"
+        isEnabled(ctx) -> "대기 (내장 우회 꺼짐 · 경유 안 함)"
+        else -> "OFF"
     }
 }
