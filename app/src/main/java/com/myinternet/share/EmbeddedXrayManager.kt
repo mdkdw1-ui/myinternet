@@ -455,6 +455,7 @@ object EmbeddedXrayManager {
             if (root.optJSONObject("log") == null) {
                 root.put("log", buildLogConfig(filesDir))
             }
+            applyDnsAndQuicFix(root, blockQuic = usesVisionOrHysteria(root))
             return root.toString()
         }
 
@@ -476,20 +477,10 @@ object EmbeddedXrayManager {
                 .put(proxyOutbound)
                 .put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
                 .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
+                .put(JSONObject().put("tag", DNS_OUT_TAG).put("protocol", "dns"))
         )
-        val rules = JSONArray()
-        // Hysteria2 는 UDP 를 QUIC DATAGRAM 으로 나르는데, 번들 코어의 MaxDatagramFrameSize 가 1200 이라
-        // 앱의 QUIC(UDP 443) 패킷(1200~1350B)이 그대로 버려져 유튜브·브라우저가 멈추거나 느려진다.
-        // UDP 443 만 막아두면 브라우저가 바로 TCP(HTTPS)로 내려와 훨씬 안정적으로 돈다.
-        if (parsed.scheme == "hysteria2" || parsed.scheme == "hy2") {
-            rules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("network", "udp")
-                    .put("port", 443)
-                    .put("outboundTag", "block")
-            )
-        }
+        // DNS 질의(198.18.0.2:53)는 dns-out 이 받고, QUIC(UDP 443)은 막는다 — buildDnsRule/buildQuicBlockRule 주석 참고.
+        val rules = buildBaseRules()
         rules.put(
             JSONObject()
                 .put("type", "field")
@@ -502,6 +493,7 @@ object EmbeddedXrayManager {
                 .put("port", "1-65535")
                 .put("outboundTag", "proxy")
         )
+        root.put("dns", buildDnsConfig())
         root.put(
             "routing",
             JSONObject()
@@ -512,6 +504,127 @@ object EmbeddedXrayManager {
                 .put("rules", rules)
         )
         return root.toString()
+    }
+
+    /** hev mapdns·VPN DNS 주소. 이 주소:53 으로 들어온 DNS 질의는 내장 DNS 가 받아야 한다. */
+    private const val FAKE_DNS_IP = "198.18.0.2"
+
+    /** 내장 DNS(dns) 아웃바운드 태그. */
+    private const val DNS_OUT_TAG = "dns-out"
+
+    /**
+     * 내장 DNS 설정 — dns 아웃바운드가 이 서버들로 직접 질의한다.
+     *
+     * 번들 코어(xtls/xray-core 676eaf66 · v26.11.9) 실측(SOCKS5 UDP 로 198.18.0.2:53 질의):
+     *  · `servers` 만으로도 dns-out 이 A/AAAA 를 조회해 응답하고, 조회 트래픽은 routing 규칙을
+     *    그대로 타서 proxy(터널)로 나간다 → 중국 DNS 오염을 피한다.
+     *  · `queryStrategy=UseIPv4`: AAAA 질의에는 빈 응답(NOERROR·0 answers)을 준다. 실제 AAAA 를 주면
+     *    앱이 서버가 나갈 수 없는 IPv6 주소로 먼저 붙다 실패하므로, 이 앱의 가짜 IPv4(mapdns)→도메인
+     *    경로만 쓰게 한다.
+     *  · HTTPS(SVCB) 질의는 코어 기본값(nonIPQuery=reject)대로 빈 응답을 준다 — 타임아웃 없음.
+     */
+    private fun buildDnsConfig(): JSONObject {
+        return JSONObject()
+            .put("servers", JSONArray().put("1.1.1.1").put("8.8.8.8"))
+            .put("queryStrategy", "UseIPv4")
+    }
+
+    /**
+     * 모든 내장 우회 프로필 공통 라우팅 앞머리.
+     * 1) hev 의 mapdns 는 A 레코드만 직접 응답하고 AAAA·HTTPS 같은 질의는 198.18.0.2:53 목적지 그대로
+     *    SOCKS5 로 넘긴다. 이걸 proxy 아웃바운드로 보내면 존재하지 않는 198.18.0.2:53 으로 나가
+     *    타임아웃·무응답만 쌓인다(xray.log 에 초당 수 건). dns-out 이 받아 실제로 질의하게 한다.
+     * 2) VLESS(flow=xtls-rprx-vision)도 Hysteria2 도 QUIC(UDP 443)을 나르지 못한다.
+     *    · Vision: proxy/vless/outbound 가 `XTLS rejected UDP/443 traffic` 으로 즉시 거절(실측 로그)
+     *    · Hysteria2: QUIC DATAGRAM MaxDatagramFrameSize 1200 초과 패킷 유실
+     *    UDP 443 만 막으면 브라우저·유튜브가 바로 TCP(HTTPS)로 내려와 훨씬 안정적이다.
+     */
+    private fun buildBaseRules(): JSONArray {
+        val rules = JSONArray()
+        rules.put(buildDnsRule())
+        rules.put(buildQuicBlockRule())
+        return rules
+    }
+
+    private fun buildDnsRule(): JSONObject {
+        return JSONObject()
+            .put("type", "field")
+            .put("network", "udp")
+            .put("ip", JSONArray().put(FAKE_DNS_IP))
+            .put("port", 53)
+            .put("outboundTag", DNS_OUT_TAG)
+    }
+
+    private fun buildQuicBlockRule(): JSONObject {
+        return JSONObject()
+            .put("type", "field")
+            .put("network", "udp")
+            .put("port", 443)
+            .put("outboundTag", "block")
+    }
+
+    /** 직접 넣은 Xray JSON 프로필에도 같은 DNS·QUIC 수정을 건다(이미 있으면 건드리지 않는다). */
+    private fun applyDnsAndQuicFix(root: JSONObject, blockQuic: Boolean) {
+        if (root.optJSONObject("dns") == null) root.put("dns", buildDnsConfig())
+
+        val outbounds = root.optJSONArray("outbounds")
+            ?: JSONArray().also { root.put("outbounds", it) }
+        var hasDnsOut = false
+        for (i in 0 until outbounds.length()) {
+            val o = outbounds.optJSONObject(i) ?: continue
+            if (o.optString("protocol") == "dns" || o.optString("tag") == DNS_OUT_TAG) {
+                hasDnsOut = true
+                break
+            }
+        }
+        if (!hasDnsOut) {
+            outbounds.put(JSONObject().put("tag", DNS_OUT_TAG).put("protocol", "dns"))
+        }
+        // QUIC 차단 규칙이 없는 blackhole 태그를 가리키면 코어가 `non existing outTag: block`
+        // 경고만 남기고 패킷을 버린다(동작은 하지만 로그가 지저분하다) → 블록 아웃바운드를 보장한다.
+        if (blockQuic && !hasBlockOutbound(outbounds)) {
+            outbounds.put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
+        }
+
+        val routing = root.optJSONObject("routing")
+            ?: JSONObject().put("domainStrategy", "AsIs").also { root.put("routing", it) }
+        val existing = routing.optJSONArray("rules") ?: JSONArray()
+        val merged = JSONArray()
+        // 규칙은 앞에서부터 먼저 맞는 것이 이기므로 수정 규칙을 맨 앞에 둔다.
+        merged.put(buildDnsRule())
+        if (blockQuic) merged.put(buildQuicBlockRule())
+        for (i in 0 until existing.length()) merged.put(existing.opt(i))
+        routing.put("rules", merged)
+    }
+
+    /** 이 JSON 이 QUIC 을 나르지 못하는 아웃바운드(flow=vision VLESS·Hysteria2)를 쓰는지. */
+    private fun usesVisionOrHysteria(root: JSONObject): Boolean {
+        val outbounds = root.optJSONArray("outbounds") ?: return false
+        for (i in 0 until outbounds.length()) {
+            val o = outbounds.optJSONObject(i) ?: continue
+            when (o.optString("protocol")) {
+                "hysteria" -> return true
+                "vless" -> {
+                    val vnext = o.optJSONObject("settings")?.optJSONArray("vnext") ?: continue
+                    for (j in 0 until vnext.length()) {
+                        val users = vnext.optJSONObject(j)?.optJSONArray("users") ?: continue
+                        for (k in 0 until users.length()) {
+                            val flow = users.optJSONObject(k)?.optString("flow") ?: ""
+                            if (flow.contains("vision")) return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun hasBlockOutbound(outbounds: JSONArray): Boolean {
+        for (i in 0 until outbounds.length()) {
+            val o = outbounds.optJSONObject(i) ?: continue
+            if (o.optString("tag") == "block" && o.optString("protocol") == "blackhole") return true
+        }
+        return false
     }
 
     private fun buildLogConfig(filesDir: File?): JSONObject {
