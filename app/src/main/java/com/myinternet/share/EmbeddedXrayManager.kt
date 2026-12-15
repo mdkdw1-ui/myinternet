@@ -479,6 +479,31 @@ object EmbeddedXrayManager {
                 .put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
                 .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
         )
+        val rules = JSONArray()
+        // Hysteria2 는 UDP 를 QUIC DATAGRAM 으로 나르는데, 번들 코어의 MaxDatagramFrameSize 가 1200 이라
+        // 앱의 QUIC(UDP 443) 패킷(1200~1350B)이 그대로 버려져 유튜브·브라우저가 멈추거나 느려진다.
+        // UDP 443 만 막아두면 브라우저가 바로 TCP(HTTPS)로 내려와 훨씬 안정적으로 돈다.
+        if (parsed.scheme == "hysteria2" || parsed.scheme == "hy2") {
+            rules.put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("network", "udp")
+                    .put("port", 443)
+                    .put("outboundTag", "block")
+            )
+        }
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("ip", JSONArray().put("127.0.0.0/8").put("::1/128"))
+                .put("outboundTag", "direct")
+        )
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("port", "1-65535")
+                .put("outboundTag", "proxy")
+        )
         root.put(
             "routing",
             JSONObject()
@@ -486,22 +511,7 @@ object EmbeddedXrayManager {
                 // (이 앱은 hev 의 mapdns 가 가짜 IP 를 내주고 도메인을 ATYP=3 으로 전달하므로
                 //  여기서 UseIP 로 바꾸면 오히려 폰의 느린 로컬 DNS 지연이 끼여들어 느려진다.)
                 .put("domainStrategy", "AsIs")
-                .put(
-                    "rules",
-                    JSONArray()
-                        .put(
-                            JSONObject()
-                                .put("type", "field")
-                                .put("ip", JSONArray().put("127.0.0.0/8").put("::1/128"))
-                                .put("outboundTag", "direct")
-                        )
-                        .put(
-                            JSONObject()
-                                .put("type", "field")
-                                .put("port", "1-65535")
-                                .put("outboundTag", "proxy")
-                        )
-                )
+                .put("rules", rules)
         )
         return root.toString()
     }
