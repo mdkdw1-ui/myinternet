@@ -452,6 +452,9 @@ object EmbeddedXrayManager {
             if (inbounds == null || inbounds.length() == 0) {
                 root.put("inbounds", JSONArray().put(buildSocksInbound(socksPort)))
             }
+            if (root.optJSONObject("log") == null) {
+                root.put("log", buildLogConfig(filesDir))
+            }
             return root.toString()
         }
 
@@ -465,12 +468,7 @@ object EmbeddedXrayManager {
         val root = JSONObject()
         // Xray 내부 오류(TLS·인증서·다이얼 실패)를 파일로 남긴다.
         // libv2ray 는 Go 코어의 stdout 을 잡아주지 않으므로, 코어가 직접 쓰는 log.error/access 를 쓴다.
-        val logCfg = JSONObject().put("loglevel", "info")
-        if (filesDir != null) {
-            logCfg.put("error", File(filesDir, XRAY_LOG).absolutePath)
-            logCfg.put("access", File(filesDir, XRAY_ACCESS_LOG).absolutePath)
-        }
-        root.put("log", logCfg)
+        root.put("log", buildLogConfig(filesDir))
         root.put("inbounds", JSONArray().put(buildSocksInbound(socksPort)))
         root.put(
             "outbounds",
@@ -514,6 +512,15 @@ object EmbeddedXrayManager {
                 .put("rules", rules)
         )
         return root.toString()
+    }
+
+    private fun buildLogConfig(filesDir: File?): JSONObject {
+        val logCfg = JSONObject().put("loglevel", "info")
+        if (filesDir != null) {
+            logCfg.put("error", File(filesDir, XRAY_LOG).absolutePath)
+            logCfg.put("access", File(filesDir, XRAY_ACCESS_LOG).absolutePath)
+        }
+        return logCfg
     }
 
     private fun buildSocksInbound(port: Int): JSONObject {

@@ -86,8 +86,10 @@ class XrayService : Service() {
         activeProfileName = profile.name
 
         // 이전 실행의 Xray 로그가 너무 커졌으면 비운다(코어가 직접 append 한다).
-        truncateIfLarge(File(filesDir, EmbeddedXrayManager.XRAY_LOG), 1_500_000L)
-        truncateIfLarge(File(filesDir, EmbeddedXrayManager.XRAY_ACCESS_LOG), 1_500_000L)
+        //  주의: Xray 는 log.error/access 경로의 디렉터리/파일이 없으면 아예 뜨지 않는다
+        //  ("failed to initialize access logger") → 시작 전에 파일을 만들어 둔다.
+        prepareLogFile(File(filesDir, EmbeddedXrayManager.XRAY_LOG), 1_500_000L)
+        prepareLogFile(File(filesDir, EmbeddedXrayManager.XRAY_ACCESS_LOG), 1_500_000L)
 
         coreThread = thread(isDaemon = true, name = "xray-core") {
             try {
@@ -277,9 +279,11 @@ class XrayService : Service() {
         transitioning = false
     }
 
-    private fun truncateIfLarge(f: File, limit: Long) {
+    private fun prepareLogFile(f: File, limit: Long) {
         try {
-            if (f.exists() && f.length() > limit) f.writeText("")
+            f.parentFile?.mkdirs()
+            if (!f.exists()) f.createNewFile()
+            else if (f.length() > limit) f.writeText("")
         } catch (_: Throwable) {}
     }
 
