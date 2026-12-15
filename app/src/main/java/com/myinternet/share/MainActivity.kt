@@ -1253,7 +1253,8 @@ class MainActivity : Activity() {
     private fun syncXrayCard() {
         val active = EmbeddedXrayManager.getActiveProfile(this)
         xrayProfileTv?.text = if (active != null) {
-            "활성 프로필: ${active.name}\n${active.summary}"
+            val warn = if (active.warning.isNotEmpty()) "\n⚠️ ${active.warning}" else ""
+            "활성 프로필: ${active.name}\n${active.summary}$warn"
         } else {
             "저장된 프로필 없음 — [📋 링크 붙여넣기]로 vless:// 또는 hysteria2:// 링크를 추가하세요"
         }

@@ -381,8 +381,14 @@ class XrayService : Service() {
                 val intent = Intent(ctx, XrayService::class.java)
                     .setAction("start")
                     .putExtra("profileId", active.id)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent)
-                else ctx.startService(intent)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent)
+                    else ctx.startService(intent)
+                } catch (e: Throwable) {
+                    // Android 12+ 백그라운드 FGS 제한에 걸리면 일반 서비스 시작으로 한 번 더 시도한다.
+                    AppLog.e("xray", "startForegroundService 거부 → startService 재시도: ${e.javaClass.simpleName}")
+                    ctx.startService(intent)
+                }
                 AppLog.i("xray", "코어 자동 재시작 요청: ${active.name}")
                 true
             } catch (t: Throwable) {

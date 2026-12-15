@@ -76,7 +76,7 @@ object UpstreamProxyManager {
      */
     fun disableIfXrayStopped(ctx: Context): Boolean {
         if (!isEnabled(ctx)) return false
-        if (XrayService.running || XrayService.starting) return false
+        if (XrayService.running || XrayService.starting || XrayService.transitioning) return false
         setEnabled(ctx, false)
         AppLog.i("upstream", "내장 우회가 꺼져 있어 업스트림 설정 해제 (${getEndpointText(ctx)})")
         return true
