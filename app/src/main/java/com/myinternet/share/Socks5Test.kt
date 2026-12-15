@@ -23,10 +23,10 @@ object Socks5Test {
         return null
     }
 
-    fun tcp(ctx: Context?, host: String, port: Int): String {
+    fun tcp(ctx: Context?, host: String, port: Int, bindWifi: Boolean = true): String {
         var s: Socket? = null
         return try {
-            val factory = ctx?.let { getWifiSocketFactory(it) }
+            val factory = if (bindWifi) ctx?.let { getWifiSocketFactory(it) } else null
             val sock: Socket = factory?.createSocket() ?: Socket()
             s = sock
             sock.connect(InetSocketAddress(host, port), 5000)
@@ -54,11 +54,11 @@ object Socks5Test {
         }
     }
 
-    fun udp(ctx: Context?, host: String, port: Int): String {
+    fun udp(ctx: Context?, host: String, port: Int, bindWifi: Boolean = true): String {
         var s: Socket? = null
         var ds: DatagramSocket? = null
         return try {
-            val factory = ctx?.let { getWifiSocketFactory(it) }
+            val factory = if (bindWifi) ctx?.let { getWifiSocketFactory(it) } else null
             val sock: Socket = factory?.createSocket() ?: Socket()
             s = sock
             sock.connect(InetSocketAddress(host, port), 5000)
@@ -83,7 +83,7 @@ object Socks5Test {
             val pkt = hdr + dns
             ds = DatagramSocket()
             try {
-                if (ctx != null) {
+                if (bindWifi && ctx != null) {
                     val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                     for (n in cm.allNetworks) {
                         val caps = cm.getNetworkCapabilities(n) ?: continue

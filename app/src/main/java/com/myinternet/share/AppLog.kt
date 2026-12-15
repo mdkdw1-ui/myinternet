@@ -100,6 +100,9 @@ object AppLog {
         sb.append("wireguard: running=").append(WireGuardService.running)
             .append(" lastError=").append(WireGuardService.lastError.ifEmpty { "-" }).append('\n')
         sb.append("xray: running=").append(XrayService.running)
+            .append(" starting=").append(XrayService.starting)
+            .append(" transition=").append(XrayService.transitioning)
+            .append(" alive=").append(XrayService.isCoreAlive())
             .append(" profile=").append(XrayService.activeProfileName.ifEmpty { "-" })
             .append(" lastError=").append(XrayService.lastError.ifEmpty { "-" }).append('\n')
 
@@ -115,6 +118,15 @@ object AppLog {
                 .append(" whitelist=").append(AdBlockFilterManager.whitelistSize()).append('\n')
             sb.append("upstream: ").append(UpstreamProxyManager.summaryText(ctx)).append('\n')
         }
+
+        val xrayTail = if (ctx != null) {
+            try {
+                val xf = java.io.File(ctx.filesDir, EmbeddedXrayManager.XRAY_LOG)
+                if (xf.exists()) {
+                    synchronized(fileLock) { xf.readText() }.lineSequence().toList().takeLast(25).joinToString("\n")
+                } else "(xray.log 없음)"
+            } catch (t: Throwable) { "(xray.log 오류: ${t.message})" }
+        } else "-"
 
         val hevTail = if (ctx != null) {
             try {
@@ -136,6 +148,7 @@ object AppLog {
             .append(BraveVPNService.activeBridge?.recentDnsTrace() ?: "(bridge 없음)")
         sb.append("\n\n--- socks5 events ---\n")
             .append(BraveVPNService.localSocksInstance?.recentEventsSummary() ?: "-")
+        sb.append("\n\n--- xray.log tail (25) ---\n").append(xrayTail)
         sb.append("\n\n--- hev.log tail (15) ---\n").append(hevTail)
         sb.append("\n\n--- recent errors ---\n").append(extractErrorSummary(tail, hevTail))
         sb.append("\n\n--- app.log tail (20) ---\n").append(tail).append('\n')
@@ -171,6 +184,16 @@ object AppLog {
         try {
             val f = File(ctx.filesDir, name)
             if (f.exists()) f.readText() else "(없음)"
+        } catch (e: Exception) { "(읽기 실패: ${e.message})" }
+    }
+
+    /** 파일 끝에서 maxLines 줄만 읽는다(큰 로그도 OOM 없이). */
+    fun readTail(ctx: Context, name: String, maxLines: Int): String = synchronized(fileLock) {
+        try {
+            val f = File(ctx.filesDir, name)
+            if (!f.exists()) return "(없음)"
+            val all = f.readLines()
+            all.takeLast(maxLines).joinToString("\n")
         } catch (e: Exception) { "(읽기 실패: ${e.message})" }
     }
 
@@ -258,6 +281,8 @@ object AppLog {
             synchronized(fileLock) {
                 try { File(ctx.filesDir, "app.log").delete() } catch (_: Exception) {}
                 try { File(ctx.filesDir, "hev.log").delete() } catch (_: Exception) {}
+                try { File(ctx.filesDir, EmbeddedXrayManager.XRAY_LOG).delete() } catch (_: Exception) {}
+                try { File(ctx.filesDir, EmbeddedXrayManager.XRAY_ACCESS_LOG).delete() } catch (_: Exception) {}
                 try {
                     val p = Runtime.getRuntime().exec(arrayOf("logcat", "-c"))
                     p.waitFor(2, TimeUnit.SECONDS)

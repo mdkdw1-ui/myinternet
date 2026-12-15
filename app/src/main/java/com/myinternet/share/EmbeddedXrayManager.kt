@@ -4,6 +4,8 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.Base64
 import java.util.UUID
 
 object EmbeddedXrayManager {
@@ -262,19 +264,115 @@ object EmbeddedXrayManager {
         return ParsedUri(scheme, userInfo, host, port, query, fragment)
     }
 
+    /**
+     * pinSHA256 값을 Xray 코어가 받는 형식(쉼표로 구분한 64자리 hex)으로 정규화한다.
+     *
+     * 번들 코어(xtls/xray-core 676eaf66 · v26.11.9)의 infra/conf/transport_security.go 는
+     * `pinnedPeerCertSha256` 문자열을 쉼표로 나눈 뒤 각 값을 hex.DecodeString(콜론 제거) 으로 읽고
+     * 길이가 정확히 32바이트가 아니면 설정 전체를 실패시킨다(`incorrect pinnedPeerCertSha256 length`).
+     * 따라서 OpenSSL 지문(hex·콜론)과 클라이언트별 base64/base64url 표기를 모두 hex 로 맞춘다.
+     */
     private fun normalizePinSha256(raw: String): String {
-        val parts = raw.split(',')
-            .map { part ->
-                part.trim()
-                    .removePrefix("sha256/")
-                    .removePrefix("SHA256/")
-                    .removePrefix("SHA256 Fingerprint=")
-                    .replace(":", "")
-                    .replace(" ", "")
-                    .lowercase()
+        if (raw.isBlank()) return ""
+        val out = ArrayList<String>()
+        for (partRaw in raw.split(',', '|', ';')) {
+            var part = partRaw.trim()
+                .removePrefix("sha256/")
+                .removePrefix("SHA256/")
+                .removePrefix("SHA256 Fingerprint=")
+                .replace(" ", "")
+            if (part.isEmpty()) continue
+            val hexCandidate = part.replace(":", "").lowercase()
+            if (hexCandidate.matches(Regex("^[0-9a-f]{64}$"))) {
+                if (!out.contains(hexCandidate)) out.add(hexCandidate)
+                continue
             }
-            .filter { it.matches(Regex("^[0-9a-f]{64}$")) }
-        return parts.joinToString(",")
+            // base64 / base64url 로 적힌 32바이트 지문도 받아준다.
+            val b64 = part.replace('-', '+').replace('_', '/').trimEnd('=')
+            if (b64.length < 40) continue
+            val padded = b64 + "=".repeat((4 - b64.length % 4) % 4)
+            val decoded = try {
+                Base64.getDecoder().decode(padded)
+            } catch (_: Throwable) {
+                try {
+                    Base64.getUrlDecoder().decode(padded)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (decoded != null && decoded.size == 32) {
+                val hex = decoded.joinToString("") { String.format("%02x", it) }
+                if (!out.contains(hex)) out.add(hex)
+            }
+        }
+        return out.joinToString(",")
+    }
+
+    /** 밖에서 받아온 지문(hex/base64)을 코어용 hex 로 정규화. */
+    fun normalizedPin(raw: String): String = normalizePinSha256(raw)
+
+    /** 링크에 이미 들어 있는 pinSHA256(hex) 값. 없으면 "". */
+    fun pinOf(rawUri: String): String {
+        return try {
+            val q = parseGenericUri(rawUri.trim()).query
+            normalizePinSha256(q["pinSHA256"] ?: q["pcs"] ?: q["pin"] ?: q["pinsha256"] ?: "")
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * 자체 서명 인증서라 pin 없이는 TLS 검증이 불가능한 링크인지.
+     * (Hysteria2 는 항상, VLESS 는 security=tls + insecure=1 일 때만)
+     */
+    fun needsPin(rawUri: String): Boolean {
+        return try {
+            val p = parseGenericUri(rawUri.trim())
+            if (p.scheme == "hysteria2" || p.scheme == "hy2") {
+                pinOf(rawUri).isEmpty()
+            } else if (p.scheme == "vless") {
+                val sec = (p.query["security"] ?: "none").lowercase()
+                val insecure = p.query["insecure"] == "1" || p.query["allowInsecure"] == "1"
+                sec == "tls" && insecure && pinOf(rawUri).isEmpty()
+            } else false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    data class TlsProbe(val host: String, val port: Int, val serverName: String, val quic: Boolean)
+
+    /** libv2ray.fetchQuicCertSha256/fetchTlsCertSha256 로 지문을 받아올 대상. */
+    fun tlsProbeOf(rawUri: String): TlsProbe? {
+        return try {
+            val p = parseGenericUri(rawUri.trim())
+            val quic = p.scheme == "hysteria2" || p.scheme == "hy2"
+            val sni = (p.query["sni"] ?: p.query["peer"] ?: p.host).trim().ifEmpty { p.host }
+            TlsProbe(p.host, p.port, sni, quic)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 링크의 쿼리에 pinSHA256=<hex> 를 넣는다(기존 핀 파라미터는 제거). */
+    fun withPin(rawUri: String, pinHex: String): String {
+        val pin = normalizePinSha256(pinHex)
+        if (pin.isEmpty()) return rawUri
+        val uri = rawUri.trim()
+        val hashIdx = uri.indexOf('#')
+        val fragment = if (hashIdx >= 0) uri.substring(hashIdx) else ""
+        val beforeHash = if (hashIdx >= 0) uri.substring(0, hashIdx) else uri
+        val qIdx = beforeHash.indexOf('?')
+        val base = if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash
+        val rawQuery = if (qIdx >= 0) beforeHash.substring(qIdx + 1) else ""
+        val kept = rawQuery.split('&')
+            .filter { it.isNotEmpty() }
+            .filterNot {
+                val k = it.substringBefore('=').lowercase()
+                k == "pinsha256" || k == "pcs" || k == "pin"
+            }
+        val merged = (kept + "pinSHA256=${pin.split(',')[0]}").joinToString("&")
+        return "$base?$merged$fragment"
     }
 
     fun parseProfile(rawInput: String): XrayProfile {
@@ -313,11 +411,11 @@ object EmbeddedXrayManager {
             }
             "hysteria2", "hy2" -> {
                 if (parsed.userInfo.isEmpty()) throw IllegalArgumentException("Hysteria2 비밀번호(auth)가 비어 있습니다.")
-                val rawPin = parsed.query["pinSHA256"] ?: parsed.query["pcs"] ?: parsed.query["pinsha256"] ?: ""
+                val rawPin = parsed.query["pinSHA256"] ?: parsed.query["pcs"] ?: parsed.query["pin"]
+                    ?: parsed.query["pinsha256"] ?: ""
                 val pin = normalizePinSha256(rawPin)
-                val insecure = parsed.query["insecure"] == "1" || parsed.query["allowInsecure"] == "1"
-                val warning = if (pin.isEmpty() && insecure) {
-                    "pinSHA256 인증서 지문이 없어 자체 서명 인증서 검증에 실패할 수 있습니다. VLESS+Reality 또는 최신 오라클 스크립트 링크를 사용하세요."
+                val warning = if (pin.isEmpty()) {
+                    "pinSHA256 인증서 지문이 없습니다. 번들 코어(v26.11.9)는 allowInsecure 를 제거해서 자체 서명 인증서는 핀으로만 검증됩니다 → 켤 때 지문을 자동으로 받아옵니다(실패하면 로그 확인)."
                 } else ""
                 val name = parsed.fragment.ifEmpty { "Hysteria2-${parsed.host}:${parsed.port}" }
                 val pinTag = if (pin.isNotEmpty()) "pinSHA256" else "TLS"
@@ -335,7 +433,18 @@ object EmbeddedXrayManager {
         }
     }
 
-    fun buildXrayConfigJson(rawInput: String, socksPort: Int = DEFAULT_SOCKS_PORT): String {
+    /** Xray 코어가 직접 쓰는 로그 파일 이름 (LogActivity·진단에서 함께 본다). */
+    const val XRAY_LOG = "xray.log"
+    const val XRAY_ACCESS_LOG = "xray-access.log"
+
+    fun xrayLogFile(ctx: Context) = File(ctx.filesDir, XRAY_LOG)
+    fun xrayAccessLogFile(ctx: Context) = File(ctx.filesDir, XRAY_ACCESS_LOG)
+
+    fun buildXrayConfigJson(
+        rawInput: String,
+        socksPort: Int = DEFAULT_SOCKS_PORT,
+        filesDir: File? = null
+    ): String {
         val trimmed = rawInput.trim()
         if (trimmed.startsWith("{")) {
             val root = JSONObject(trimmed)
@@ -354,7 +463,14 @@ object EmbeddedXrayManager {
         }
 
         val root = JSONObject()
-        root.put("log", JSONObject().put("loglevel", "warning"))
+        // Xray 내부 오류(TLS·인증서·다이얼 실패)를 파일로 남긴다.
+        // libv2ray 는 Go 코어의 stdout 을 잡아주지 않으므로, 코어가 직접 쓰는 log.error/access 를 쓴다.
+        val logCfg = JSONObject().put("loglevel", "info")
+        if (filesDir != null) {
+            logCfg.put("error", File(filesDir, XRAY_LOG).absolutePath)
+            logCfg.put("access", File(filesDir, XRAY_ACCESS_LOG).absolutePath)
+        }
+        root.put("log", logCfg)
         root.put("inbounds", JSONArray().put(buildSocksInbound(socksPort)))
         root.put(
             "outbounds",
@@ -460,10 +576,16 @@ object EmbeddedXrayManager {
                     alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { arr.put(it) }
                     if (arr.length() > 0) tls.put("alpn", arr)
                 }
-                val rawPin = q["pinSHA256"] ?: q["pcs"] ?: q["pinsha256"] ?: ""
+                val rawPin = q["pinSHA256"] ?: q["pcs"] ?: q["pin"] ?: q["pinsha256"] ?: ""
                 val pin = normalizePinSha256(rawPin)
                 if (pin.isNotEmpty()) {
+                    // 핀이 있으면 코어가 InsecureSkipVerify + 지문 검증으로 처리한다.
+                    // (allowInsecure 는 v26.11.9 에서 제거되어 설정 전체를 실패시키므로 절대 넣지 않는다)
                     tls.put("pinnedPeerCertSha256", pin)
+                } else if (q["allowInsecure"] == "1" || q["insecure"] == "1" || q["allowinsecure"] == "1") {
+                    // 자체 서명 + 핀 없음: 이 코어로는 검증을 통과할 수 없다. 켤 때 핀을 자동 계산한다.
+                } else {
+                    // 공인 인증서면 시스템 루트로 검증된다.
                 }
                 stream.put("tlsSettings", tls)
             }
@@ -509,22 +631,25 @@ object EmbeddedXrayManager {
 
     private fun buildHysteria2Outbound(parsed: ParsedUri): JSONObject {
         val q = parsed.query
-        val sni = (q["sni"] ?: parsed.host).trim()
+        val sni = (q["sni"] ?: q["peer"] ?: parsed.host).trim()
         val tls = JSONObject()
             .put("serverName", sni)
             .put("alpn", JSONArray().put("h3"))
-        val rawPin = q["pinSHA256"] ?: q["pcs"] ?: q["pinsha256"] ?: ""
+        val rawPin = q["pinSHA256"] ?: q["pcs"] ?: q["pin"] ?: q["pinsha256"] ?: ""
         val pin = normalizePinSha256(rawPin)
         if (pin.isNotEmpty()) {
             tls.put("pinnedPeerCertSha256", pin)
         }
-        // 번들 코어(app/libs/libv2ray.aar → xtls/xray-core v1.260327.1 · commit 676eaf66)의
-        // hysteria 클라이언트 설정 스키마는 version/address/port 세 개뿐이다.
-        // (infra/conf/hysteria.go 의 HysteriaClientConfig). up/down/bandwidth 같은 대역폭 필드는
-        // 이 코어에 존재하지 않아 넣어도 조용히 무시된다 → 넣지 않는다.
+        // 번들 코어(app/libs/libv2ray.aar → xtls/xray-core commit 676eaf66 · v26.11.9) 검증 결과:
+        //  · 아웃바운드 settings(infra/conf/hysteria.go HysteriaClientConfig)는 version/address/port 만 받는다.
+        //    여기에 auth 를 넣으면 조용히 무시되어 서버 인증(Hysteria-Auth)이 빈 값으로 나가고
+        //    "auth failed code ..." 로 모든 연결이 죽는다. (이전 버전의 실제 고장 원인)
+        //  · auth/udpIdleTimeout 은 전송 계층 설정인 streamSettings.hysteriaSettings 가 받는다.
+        //    (infra/conf/transport_method.go HysteriaConfig{version, auth, udpIdleTimeout, masquerade})
         val hySettings = JSONObject()
             .put("version", 2)
             .put("auth", parsed.userInfo)
+            .put("udpIdleTimeout", 60)
 
         val stream = JSONObject()
             .put("network", "hysteria")

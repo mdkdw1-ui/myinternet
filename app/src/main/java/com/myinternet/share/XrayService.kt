@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import org.json.JSONObject
+import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
@@ -77,21 +79,15 @@ class XrayService : Service() {
     private fun startCore(profile: EmbeddedXrayManager.XrayProfile) {
         stopCore(disableUpstream = false)
         stopRequested = false
+        transitioning = true
         starting = true
         running = false
         lastError = ""
         activeProfileName = profile.name
 
-        val configJson = try {
-            EmbeddedXrayManager.buildXrayConfigJson(profile.uri, EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
-        } catch (t: Throwable) {
-            lastError = t.message ?: "설정 JSON 생성 실패"
-            AppLog.e("xray", "설정 생성 실패", t)
-            starting = false
-            clearUpstream()
-            stopSelf()
-            return
-        }
+        // 이전 실행의 Xray 로그가 너무 커졌으면 비운다(코어가 직접 append 한다).
+        truncateIfLarge(File(filesDir, EmbeddedXrayManager.XRAY_LOG), 1_500_000L)
+        truncateIfLarge(File(filesDir, EmbeddedXrayManager.XRAY_ACCESS_LOG), 1_500_000L)
 
         coreThread = thread(isDaemon = true, name = "xray-core") {
             try {
@@ -109,6 +105,30 @@ class XrayService : Service() {
                     }
                 }
 
+                // 인증서 지문(pinSHA256)이 없는 자체 서명 링크는 코어를 띄우기 전에 지문을 받아온다.
+                val effectiveUri = try {
+                    ensurePin(profile, libCls)
+                } catch (t: Throwable) {
+                    AppLog.e("xray", "인증서 지문 확보 실패", t)
+                    profile.uri
+                }
+
+                val configJson = try {
+                    EmbeddedXrayManager.buildXrayConfigJson(
+                        effectiveUri,
+                        EmbeddedXrayManager.DEFAULT_SOCKS_PORT,
+                        filesDir
+                    )
+                } catch (t: Throwable) {
+                    lastError = t.message ?: "설정 JSON 생성 실패"
+                    AppLog.e("xray", "설정 생성 실패", t)
+                    transitioning = false
+                    starting = false
+                    clearUpstream()
+                    stopSelf()
+                    return@thread
+                }
+
                 val callbackProxy = Proxy.newProxyInstance(
                     handlerCls.classLoader,
                     arrayOf(handlerCls)
@@ -117,6 +137,11 @@ class XrayService : Service() {
                         val msg = args[1]?.toString()
                         if (!msg.isNullOrBlank()) {
                             AppLog.i("xray", "core: $msg")
+                            // 설정 오류·시작 실패는 사용자가 [로그]에서 바로 볼 수 있게 오류로도 남긴다.
+                            val low = msg.lowercase()
+                            if (!running && (low.contains("fail") || low.contains("error") || msg.contains("실패"))) {
+                                lastError = msg.take(300)
+                            }
                         }
                     }
                     when (method.returnType) {
@@ -157,14 +182,17 @@ class XrayService : Service() {
                     throw IllegalStateException("CoreController.startLoop 메서드를 찾을 수 없습니다.")
                 }
 
-                val ready = waitForSocksPort(EmbeddedXrayManager.DEFAULT_SOCKS_HOST, EmbeddedXrayManager.DEFAULT_SOCKS_PORT, 4000)
+                val ready = waitForSocksPort(EmbeddedXrayManager.DEFAULT_SOCKS_HOST, EmbeddedXrayManager.DEFAULT_SOCKS_PORT, 6000)
                 if (stopRequested) return@thread
 
                 if (!ready) {
-                    lastError = "내장 코어 로컬 SOCKS5(10808) 포트가 열리지 않았습니다."
-                    AppLog.e("xray", lastError)
+                    val tail = AppLog.readTail(this, EmbeddedXrayManager.XRAY_LOG, 25)
+                    lastError = if (lastError.isNotEmpty()) lastError
+                    else "내장 코어 로컬 SOCKS5(10808) 포트가 열리지 않았습니다."
+                    AppLog.e("xray", "$lastError\n--- xray.log ---\n$tail")
                     starting = false
                     running = false
+                    transitioning = false
                     stopCore(disableUpstream = false)
                     clearUpstream()
                     stopSelf()
@@ -182,14 +210,12 @@ class XrayService : Service() {
 
                 running = true
                 starting = false
+                transitioning = false
                 lastError = ""
                 promoteForeground("${profile.name} 실행 중 (127.0.0.1:$socksPort)")
-                if (BraveVPNService.running) {
-                    try {
-                        startService(Intent(this, BraveVPNService::class.java).setAction("update_notif"))
-                    } catch (_: Throwable) {}
-                }
                 AppLog.i("xray", "내장 코어 시작 완료: ${profile.summary}")
+                // 프로필 전환·재시작 중에 VPN 이 예전 경로(브리지/직결)에 머물러 있으면 붙여준다.
+                BraveVPNService.recheckLocalAttachment(this)
             } catch (t: Throwable) {
                 val root = if (t is InvocationTargetException) t.targetException ?: t else t
                 val msg = when (root) {
@@ -198,10 +224,12 @@ class XrayService : Service() {
                 }
                 if (!stopRequested) {
                     lastError = msg
-                    AppLog.e("xray", "내장 코어 실행 실패: $msg", root)
+                    val tail = AppLog.readTail(this, EmbeddedXrayManager.XRAY_LOG, 25)
+                    AppLog.e("xray", "내장 코어 실행 실패: $msg\n--- xray.log ---\n$tail", root)
                 }
                 running = false
                 starting = false
+                transitioning = false
                 controller = null
                 controllerRef = null
                 clearUpstream()
@@ -229,6 +257,7 @@ class XrayService : Service() {
 
     private fun stopCore(disableUpstream: Boolean = true) {
         stopRequested = true
+        transitioning = true
         running = false
         starting = false
         val c = controller
@@ -245,6 +274,66 @@ class XrayService : Service() {
         coreThread = null
 
         if (disableUpstream) clearUpstream()
+        transitioning = false
+    }
+
+    private fun truncateIfLarge(f: File, limit: Long) {
+        try {
+            if (f.exists() && f.length() > limit) f.writeText("")
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * 자체 서명 인증서(Hysteria2, insecure VLESS+TLS)에서 쓸 pinSHA256 을 번들 libv2ray 에서 받아온다.
+     *
+     * app/libs/libv2ray.aar 의 libv2ray.Libv2ray 에는 v2rayNG 와 같은 지문 조회 API 가 들어 있다:
+     *   fetchQuicCertSha256(String requestJson) / fetchTlsCertSha256(String requestJson)
+     *   request = {"address":"193.123.167.118","port":8443,"serverName":"bing.com","timeoutMs":6000}
+     *   response = {"sha256":"<64자리 hex>","error":""}
+     * (코어의 allowInsecure 는 v26.11.9 에서 제거되어, 자체 서명은 이 핀으로만 통과한다)
+     */
+    private fun ensurePin(profile: EmbeddedXrayManager.XrayProfile, libCls: Class<*>): String {
+        val uri = profile.uri
+        if (!EmbeddedXrayManager.needsPin(uri)) return uri
+        val probe = EmbeddedXrayManager.tlsProbeOf(uri) ?: return uri
+        val prefs = getSharedPreferences("embedded_xray_prefs", MODE_PRIVATE)
+        val pinKey = "pin_${profile.id}"
+        val targetKey = "pin_${profile.id}_target"
+        val target = "${probe.host}:${probe.port}|${probe.serverName}"
+        val cachedPin = EmbeddedXrayManager.normalizedPin(prefs.getString(pinKey, "") ?: "")
+        if ((prefs.getString(targetKey, "") ?: "") == target && cachedPin.length == 64) {
+            AppLog.i("xray", "저장된 인증서 지문 사용 ($target)")
+            return EmbeddedXrayManager.withPin(uri, cachedPin)
+        }
+
+        val methodName = if (probe.quic) "fetchQuicCertSha256" else "fetchTlsCertSha256"
+        val request = JSONObject()
+            .put("address", probe.host)
+            .put("port", probe.port)
+            .put("serverName", probe.serverName)
+            .put("timeoutMs", 6000)
+            .toString()
+        return try {
+            val m = libCls.methods.firstOrNull {
+                it.name == methodName && it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == String::class.java
+            } ?: throw NoSuchMethodException(methodName)
+            val raw = m.invoke(null, request) as? String ?: ""
+            val obj = JSONObject(raw)
+            val sha = EmbeddedXrayManager.normalizedPin(obj.optString("sha256", ""))
+            if (sha.length == 64) {
+                prefs.edit().putString(pinKey, sha).putString(targetKey, target).apply()
+                AppLog.i("xray", "인증서 지문 확보($methodName · $target)")
+                return EmbeddedXrayManager.withPin(uri, sha)
+            }
+            val err = obj.optString("error", "").ifEmpty { raw.take(200) }
+            AppLog.e("xray", "인증서 지문 확보 실패($methodName · $target): $err")
+            uri
+        } catch (t: Throwable) {
+            val root = if (t is InvocationTargetException) t.targetException ?: t else t
+            AppLog.e("xray", "인증서 지문 확보 예외($methodName · $target): ${root.javaClass.simpleName} ${root.message}", root)
+            uri
+        }
     }
 
     /** 내장 우회 주소로된 업스트림 설정을 해제하고 DNS 캐시를 비운다. */
@@ -267,9 +356,36 @@ class XrayService : Service() {
     companion object {
         @Volatile var running = false
         @Volatile var starting = false
+
+        /** 프로필 전환·재시작 중(코어를 내리고 다시 올리는 구간). */
+        @Volatile var transitioning = false
         @Volatile var lastError = ""
         @Volatile var activeProfileName = ""
         @Volatile var socksPort = EmbeddedXrayManager.DEFAULT_SOCKS_PORT
+
+        /** 코어가 살아 있지 않고, 곧 살아날 예정도 아닌 상태 = 진짜로 멈춤. */
+        fun isCoreDown(): Boolean = !running && !starting && !transitioning && !isCoreAlive()
+
+        fun hasProfiles(ctx: android.content.Context): Boolean =
+            EmbeddedXrayManager.getActiveProfile(ctx) != null
+
+        /** 꺼져 있으면 활성 프로필로 조용히 다시 켠다(VPN 자동 복구에서 호출). */
+        fun requestRestart(ctx: android.content.Context): Boolean {
+            if (running || starting || transitioning) return false
+            val active = EmbeddedXrayManager.getActiveProfile(ctx) ?: return false
+            return try {
+                val intent = Intent(ctx, XrayService::class.java)
+                    .setAction("start")
+                    .putExtra("profileId", active.id)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent)
+                else ctx.startService(intent)
+                AppLog.i("xray", "코어 자동 재시작 요청: ${active.name}")
+                true
+            } catch (t: Throwable) {
+                AppLog.e("xray", "코어 자동 재시작 요청 실패", t)
+                false
+            }
+        }
 
         @Volatile private var controllerRef: Any? = null
         @Volatile private var isRunningMethod: java.lang.reflect.Method? = null

@@ -1081,21 +1081,35 @@ class MainActivity : Activity() {
     }
 
     private fun runTest(host: String) {
-        if (host.isEmpty()) {
+        // 내장 우회가 켜져 있으면 핫스팟(192.168.x.x:1080) 이 아니라 내장 코어(127.0.0.1:10808)를 검사한다.
+        // (예전에는 무조건 핫스팟만 검사해서 '내장 우회' 상태에서 늘 실패로 보였다)
+        val useEmbedded = XrayService.isCoreAlive() || XrayService.running ||
+            XrayService.starting || XrayService.transitioning
+        if (!useEmbedded && host.isEmpty()) {
             Toast.makeText(this, "IP를 입력하세요", Toast.LENGTH_SHORT).show()
             return
         }
+        val targetHost = if (useEmbedded) EmbeddedXrayManager.DEFAULT_SOCKS_HOST else host
+        val targetPort = if (useEmbedded) EmbeddedXrayManager.DEFAULT_SOCKS_PORT else ServerService.PORT
         Toast.makeText(this, "테스트 중...", Toast.LENGTH_SHORT).show()
         Thread {
             try {
-                val tcpResult = Socks5Test.tcp(this, host, ServerService.PORT)
-                val udpResult = Socks5Test.udp(this, host, ServerService.PORT)
-                val msg = "대상: $host\nTCP: $tcpResult\nUDP: $udpResult"
+                val tcpResult = Socks5Test.tcp(this, targetHost, targetPort, bindWifi = !useEmbedded)
+                val udpResult = Socks5Test.udp(this, targetHost, targetPort, bindWifi = !useEmbedded)
+                val msg = StringBuilder()
+                msg.append(if (useEmbedded) "대상: 내장 코어 127.0.0.1:$targetPort" else "대상: $host:$targetPort")
+                msg.append("\nTCP: ").append(tcpResult)
+                msg.append("\nUDP: ").append(udpResult)
+                if (useEmbedded) {
+                    msg.append("\n\n활성 프로필: ").append(XrayService.activeProfileName.ifEmpty { "-" })
+                    msg.append("\n=== xray.log (끝 20줄) ===\n")
+                    msg.append(AppLog.readTail(this, EmbeddedXrayManager.XRAY_LOG, 20))
+                }
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         AlertDialog.Builder(this)
                             .setTitle("결과")
-                            .setMessage(msg)
+                            .setMessage(msg.toString())
                             .setPositiveButton("확인", null)
                             .show()
                     }
@@ -1247,8 +1261,8 @@ class MainActivity : Activity() {
         val btn = btnXrayToggle
         val alive = XrayService.isCoreAlive()
         when {
-            XrayService.starting -> {
-                xrayStatusTv?.text = "◐ 내장 코어 시작 중 (${XrayService.activeProfileName})..."
+            XrayService.starting || XrayService.transitioning -> {
+                xrayStatusTv?.text = "◐ 내장 코어 시작/전환 중 (${XrayService.activeProfileName})..."
                 xrayStatusTv?.setTextColor(Color.parseColor("#F57C00"))
                 btn?.text = "내장 우회 시작 중..."
                 btn?.setBackgroundColor(Color.parseColor("#F57C00"))
@@ -1280,8 +1294,10 @@ class MainActivity : Activity() {
         }
 
         xrayGuardTv?.text = when {
-            BraveVPNService.running && BraveVPNService.directLocalActive ->
+            BraveVPNService.running && BraveVPNService.directLocalActive && alive ->
                 "🛡️ 이 폰 보호 VPN: ● 켜짐 · 내장 우회 직결(빠름)"
+            BraveVPNService.running && BraveVPNService.directLocalActive ->
+                "🛡️ 이 폰 보호 VPN: ● 켜짐 · 내장 코어 재시작 대기(직결 유지)"
             BraveVPNService.running && alive ->
                 "🛡️ 이 폰 보호 VPN: ● 켜짐 · 내장 우회를 타고 모든 앱이 나감"
             BraveVPNService.running ->
@@ -1492,7 +1508,7 @@ class MainActivity : Activity() {
 
     private fun stopEmbeddedXrayService() {
         try {
-            if (XrayService.running || XrayService.starting) {
+            if (XrayService.running || XrayService.starting || XrayService.transitioning) {
                 startService(Intent(this, XrayService::class.java).setAction("stop"))
             } else {
                 stopService(Intent(this, XrayService::class.java))
@@ -1614,7 +1630,7 @@ class MainActivity : Activity() {
                 EmbeddedXrayManager.setActiveProfileId(this, chosen.id)
                 syncXrayCard()
                 Toast.makeText(this, "선택됨: ${chosen.name}", Toast.LENGTH_SHORT).show()
-                if (XrayService.running) {
+                if (XrayService.running || XrayService.starting || XrayService.transitioning) {
                     startEmbeddedXrayService(alsoStartLocalVpn = false)
                 }
             }
@@ -1703,7 +1719,7 @@ class MainActivity : Activity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             setOnClickListener {
-                if (XrayService.running || XrayService.starting) {
+                if (XrayService.running || XrayService.starting || XrayService.transitioning) {
                     stopEmbeddedXrayService()
                 } else {
                     startEmbeddedXrayService(alsoStartLocalVpn = false)

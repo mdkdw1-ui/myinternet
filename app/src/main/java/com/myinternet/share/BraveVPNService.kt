@@ -8,6 +8,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import hev.htproxy.TProxyService
 import java.io.File
@@ -20,9 +22,16 @@ class BraveVPNService : VpnService() {
     private var tunBridge: TunFirewallBridge? = null
     private var started = false
     private var statsThread: Thread? = null
+    /** 다시 붙일 때 쓰는 마지막 접속 호스트(로컬 모드는 항상 127.0.0.1). */
+    private var activeHost = "127.0.0.1"
     private val PREFS_NAME = "vpn_prefs"
     private val KEY_HOST = "last_host"
     private val KEY_MODE = "last_mode"
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
@@ -136,15 +145,28 @@ class BraveVPNService : VpnService() {
             // 이 폰 보호 VPN + 내장 우회 직결 경로:
             //  방화벽·광고차단이 모두 꺼져 있으면 TunFirewallBridge·Socks5Server(자바 2단 복사)를
             //  건너뛰고 hev-socks5-tunnel 이 tun fd 를 직접 받아 127.0.0.1:10808(Xray socks-in)로 붙는다.
-            //  필터링이 필요할 때(방화벽 ON / 광고차단 ON)에는 기존 브리지 경로를 그대로 쓴다.
-            val xrayDirect = mode == "local" &&
-                XrayService.isCoreAlive() &&
-                !FirewallManager.isEnabled(this) &&
-                !FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)
+            //
+            //  중요(2026-12-16 수정): 예전에는 'XrayService.isCoreAlive()' 일 때만 직결이라,
+            //  프로필 전환으로 코어가 재시작되는 9초 사이에 터널을 다시 만들면 영영 '직결=false'
+            //  (브리지·업스트림 없음 = 중국 직결)로 떨어져 모든 연결이 타임아웃했다.
+            //  이제는 프로필이 있으면 코어 상태와 무관하게 항상 그는 10808 로 직결하고,
+            //  코어가 꺼져 있으면 아래에서 자동으로 다시 켠다.
+            val hasProfile = EmbeddedXrayManager.getActiveProfile(this) != null
+            val filtering = FirewallManager.isEnabled(this) ||
+                FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)
+            val xrayDirect = mode == "local" && hasProfile && !filtering
 
-            val useBridge = if (xrayDirect) false else (mode == "local") ||
-                (FirewallManager.isEnabled(this) &&
-                    FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY)
+            val useBridge = if (mode == "local") {
+                !xrayDirect
+            } else {
+                FirewallManager.isEnabled(this) &&
+                    FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY
+            }
+
+            if (mode == "local" && hasProfile && !XrayService.isCoreAlive() && !XrayService.starting) {
+                AppLog.i("vpn", "내장 코어가 꺼져 있어 시작을 요청합니다")
+                XrayService.requestRestart(this)
+            }
 
             if (useBridge || mode == "local") {
                 // 로컬 보호 모드(브리지·직결 모두)에서는 본 앱만 제외하고 나머지 앱이 터널을 탄다.
@@ -256,6 +278,7 @@ class BraveVPNService : VpnService() {
             running = true
             directLocalActive = xrayDirect
             currentActiveMode = mode
+            activeHost = host
             lastError = ""
             // 상태 표시줄(알림)에 직결 여부를 반영한다.
             promoteForeground(mode)
@@ -275,7 +298,6 @@ class BraveVPNService : VpnService() {
 
     private fun startStats(host: String, mode: String) {
         statsThread = thread(isDaemon = true) {
-            var recoverCount = 0
             var coreMissCount = 0
             try {
                 while (!Thread.currentThread().isInterrupted && running) {
@@ -283,27 +305,32 @@ class BraveVPNService : VpnService() {
                     if (!running) break
                     val bridgeDead = tunBridge?.let { !it.isAlive() } ?: false
                     val socksDead = mode == "local" && (localSocks?.isHealthy() == false)
-                    // 직결 모드는 내장 코어에 직접 불기 때문에, 코어가 죽으면 새 연결이 모두 막힌다.
-                    // 일시적인 재시작(프로필 교체 등)과 구분하려고 2회 연속(약 6초) 확인했을 때만 복구한다.
-                    val coreDead = directLocalActive && !XrayService.isCoreAlive()
-                    coreMissCount = if (coreDead) coreMissCount + 1 else 0
-                    if (bridgeDead || socksDead || coreMissCount >= 2) {
+                    // 직결 모드는 내장 코어에 직접 붙기 때문에, 코어가 죽으면 새 연결이 모두 막힌다.
+                    // 단 프로필 전환·재시작 중(transitioning/starting)은 정상 구간이므로 기다린다.
+                    val coreDown = directLocalActive &&
+                        !XrayService.isCoreAlive() &&
+                        !XrayService.starting &&
+                        !XrayService.transitioning
+                    coreMissCount = if (coreDown) coreMissCount + 1 else 0
+
+                    if (bridgeDead || socksDead) {
                         AppLog.e(
                             "vpn",
-                            "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead coreDead=$coreDead) → 자동 복구 시도"
+                            "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead) → 자동 복구 시도"
                         )
-                        if (recoverCount < 3) {
-                            recoverCount++
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                if (running) startTunnel(host, mode)
-                            }
-                        } else {
-                            lastError = "로컬 터널이 중단되어 자동 중지됨"
-                            stopTunnel()
-                            stopSelf()
+                        android.os.Handler(Looper.getMainLooper()).post {
+                            if (running) startTunnel(host, mode)
                         }
                         break
                     }
+
+                    if (coreMissCount == 2 || (coreMissCount > 2 && coreMissCount % 20 == 0)) {
+                        AppLog.e("vpn", "내장 코어 응답 없음(coreMiss=$coreMissCount) → 코어 재시작 요청")
+                        if (!XrayService.requestRestart(this@BraveVPNService)) {
+                            lastError = "내장 코어를 다시 켜지 못했습니다. [로그]에서 xray.log를 확인하세요."
+                        }
+                    }
+
                     val s = getStatsSafe() ?: continue
                     if (s.size >= 4) AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
                 }
@@ -343,6 +370,7 @@ class BraveVPNService : VpnService() {
 
     override fun onDestroy() {
         stopTunnel()
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
@@ -353,9 +381,37 @@ class BraveVPNService : VpnService() {
         @Volatile var lastError = ""
         @Volatile var localSocksInstance: Socks5Server? = null
         @Volatile var activeBridge: TunFirewallBridge? = null
+        @Volatile private var instance: BraveVPNService? = null
 
         /** 이 폰 보호 VPN 이 브리지·자바 SOCKS5 없이 hev → 127.0.0.1:10808 로 직결 중인지. */
         @Volatile var directLocalActive = false
+
+        /**
+         * 내장 코어가 새로 살아났을 때 호출된다(XrayService.startCore 성공 직후).
+         *  · 로컬 VPN 이 직결이면 그대로 둔다(hev 가 새 연결마다 10808 로 다시 붙는다).
+         *  · 코어가 없을 때 시작되어 브리지로 떨어진 경우에는 직결 경로로 다시 붙인다.
+         */
+        fun recheckLocalAttachment(ctx: Context) {
+            val svc = instance
+            if (svc == null || !running) return
+            val needsReattach = currentActiveMode == "local" && !directLocalActive &&
+                !FirewallManager.isEnabled(ctx) &&
+                !FeatureFlags.isEnabled(ctx, FeatureFlags.ADBLOCK_ENABLED) &&
+                EmbeddedXrayManager.getActiveProfile(ctx) != null &&
+                XrayService.isCoreAlive()
+            if (!needsReattach) {
+                try {
+                    ctx.startService(Intent(ctx, BraveVPNService::class.java).setAction("update_notif"))
+                } catch (_: Throwable) {}
+                return
+            }
+            Handler(Looper.getMainLooper()).post {
+                if (running && currentActiveMode == "local" && !directLocalActive && svc.activeHost.isNotEmpty()) {
+                    AppLog.i("vpn", "내장 코어 준비됨 → 직결(tun→10808) 경로로 다시 붙입니다")
+                    svc.startTunnel(svc.activeHost, "local")
+                }
+            }
+        }
 
         fun getStatsSafe(): LongArray? {
             if (!running) return null

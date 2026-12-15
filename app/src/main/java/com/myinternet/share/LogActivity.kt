@@ -75,12 +75,15 @@ class LogActivity : Activity() {
             try {
                 val appLog = AppLog.readFile(this, "app.log")
                 val hevLog = AppLog.readFile(this, "hev.log")
+                val xrayLog = AppLog.readFile(this, EmbeddedXrayManager.XRAY_LOG)
                 val crashLog = AppLog.readCrashBuffer()
                 val logcatText = if (rawMode) AppLog.readLogcat() else AppLog.readLogcatFiltered()
-                val errorSummary = AppLog.extractErrorSummary(appLog, hevLog, crashLog, logcatText)
+                val errorSummary = AppLog.extractErrorSummary(appLog, hevLog, xrayLog, crashLog, logcatText)
 
                 val sb = StringBuilder()
                 sb.append("=== crash 버퍼 ===\n").append(crashLog)
+                sb.append("\n=== xray.log (내장 코어 · 끝 400줄) ===\n")
+                    .append(xrayLog.lineSequence().toList().takeLast(400).joinToString("\n"))
                 sb.append("\n=== hev.log ===\n").append(hevLog.takeLast(30_000))
                 sb.append(if (rawMode) "\n=== logcat (전체 원본) ===\n" else "\n=== logcat (MyInternet · 에러) ===\n").append(logcatText)
                 sb.append("\n=== app.log ===\n").append(appLog.takeLast(80_000))
