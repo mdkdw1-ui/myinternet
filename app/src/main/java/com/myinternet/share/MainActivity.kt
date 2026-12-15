@@ -1280,6 +1280,8 @@ class MainActivity : Activity() {
         }
 
         xrayGuardTv?.text = when {
+            BraveVPNService.running && BraveVPNService.directLocalActive ->
+                "🛡️ 이 폰 보호 VPN: ● 켜짐 · 내장 우회 직결(빠름)"
             BraveVPNService.running && alive ->
                 "🛡️ 이 폰 보호 VPN: ● 켜짐 · 내장 우회를 타고 모든 앱이 나감"
             BraveVPNService.running ->
@@ -1573,6 +1575,26 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /** 현재 활성 프로필의 원본 링크(vless:// · hysteria2://)를 클립보드로 복사한다. */
+    private fun copyActiveProfileUri() {
+        val active = EmbeddedXrayManager.getActiveProfile(this)
+        if (active == null) {
+            Toast.makeText(this, "복사할 프로필이 없습니다. [📋 링크 붙여넣기]로 먼저 추가하세요.", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("myinternet-profile", active.uri))
+            Toast.makeText(
+                this,
+                "링크가 복사되었습니다 (${active.name}) — 다른 폰에서 [📋 링크 붙여넣기]로 붙이세요",
+                Toast.LENGTH_LONG
+            ).show()
+        } catch (t: Throwable) {
+            Toast.makeText(this, "복사 실패: ${t.message ?: "클립보드 오류"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun showProfilePickerDialog() {
         val list = EmbeddedXrayManager.getProfiles(this)
         if (list.isEmpty()) {
@@ -1596,6 +1618,7 @@ class MainActivity : Activity() {
                     startEmbeddedXrayService(alsoStartLocalVpn = false)
                 }
             }
+            .setPositiveButton("📋 활성 링크 복사") { _, _ -> copyActiveProfileUri() }
             .setNeutralButton("선택 프로필 삭제") { _, _ ->
                 val current = EmbeddedXrayManager.getActiveProfile(this)
                 if (current != null) {
@@ -1660,6 +1683,13 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#1565C0"))
             setOnClickListener { showProfilePickerDialog() }
         }
+        val btnCopyLink = Button(this).apply {
+            text = "📋 현재 프로필 링크 복사 (서브폰으로)"
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#E0F2F1"))
+            setTextColor(Color.parseColor("#00695C"))
+            setOnClickListener { copyActiveProfileUri() }
+        }
         manageRow.addView(btnPaste, LinearLayout.LayoutParams(0, (42 * d).toInt(), 1f).apply {
             setMargins(0, 0, (4 * d).toInt(), 0)
         })
@@ -1715,6 +1745,9 @@ class MainActivity : Activity() {
             setMargins(0, 0, 0, (8 * d).toInt())
         })
         card.addView(manageRow, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(0, 0, 0, (6 * d).toInt())
+        })
+        card.addView(btnCopyLink, LinearLayout.LayoutParams(-1, (40 * d).toInt()).apply {
             setMargins(0, 0, 0, (6 * d).toInt())
         })
         card.addView(toggleBtn, LinearLayout.LayoutParams(-1, (44 * d).toInt()).apply {

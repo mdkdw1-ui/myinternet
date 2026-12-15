@@ -366,6 +366,9 @@ object EmbeddedXrayManager {
         root.put(
             "routing",
             JSONObject()
+                // domainStrategy=AsIs: 로컬 DNS 질의를 아예 하지 않고 도메인을 그대로 서버로 넘긴다.
+                // (이 앱은 hev 의 mapdns 가 가짜 IP 를 내주고 도메인을 ATYP=3 으로 전달하므로
+                //  여기서 UseIP 로 바꾸면 오히려 폰의 느린 로컬 DNS 지연이 끼여들어 느려진다.)
                 .put("domainStrategy", "AsIs")
                 .put(
                     "rules",
@@ -515,6 +518,10 @@ object EmbeddedXrayManager {
         if (pin.isNotEmpty()) {
             tls.put("pinnedPeerCertSha256", pin)
         }
+        // 번들 코어(app/libs/libv2ray.aar → xtls/xray-core v1.260327.1 · commit 676eaf66)의
+        // hysteria 클라이언트 설정 스키마는 version/address/port 세 개뿐이다.
+        // (infra/conf/hysteria.go 의 HysteriaClientConfig). up/down/bandwidth 같은 대역폭 필드는
+        // 이 코어에 존재하지 않아 넣어도 조용히 무시된다 → 넣지 않는다.
         val hySettings = JSONObject()
             .put("version", 2)
             .put("auth", parsed.userInfo)
@@ -524,6 +531,21 @@ object EmbeddedXrayManager {
             .put("security", "tls")
             .put("tlsSettings", tls)
             .put("hysteriaSettings", hySettings)
+            // 유일하게 검증된 QUIC 튜닝 경로(streamSettings.finalmask.quicParams).
+            //  - keepAlivePeriod: 기본 0(없음)이면 30초 유휴 후 QUIC 연결이 끊겨 다음 요청마다
+            //    인증 핸드셰이크를 다시 한다. 10초 유지로 첫 패킷 지연을 줄인다(허용 2~60).
+            //  - maxIdleTimeout: 기본 30초 → 60초로 늘려 호텔 와이파이처럼 끊김 잦은 망에서 재연결을 줄인다.
+            //  - brutal 혼잡제어(brutalUp/Down)는 서버가 CC-RX 를 되돌려줄 때만 동작하고,
+            //    실제 회선 속도를 모르는 상태에서 강제하면 오히려 손실이 커져 켜지 않는다.
+            .put(
+                "finalmask",
+                JSONObject().put(
+                    "quicParams",
+                    JSONObject()
+                        .put("keepAlivePeriod", 10)
+                        .put("maxIdleTimeout", 60)
+                )
+            )
 
         return JSONObject()
             .put("tag", "proxy")

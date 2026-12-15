@@ -86,6 +86,7 @@ class BraveVPNService : VpnService() {
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
         // 업스트림은 내장 우회(XrayService) 하나뿐이다.
         if (XrayService.isCoreAlive()) flags.append("내장우회 ")
+        if (directLocalActive) flags.append("직결 ")
 
         val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
         val n = Notification.Builder(this, "vpn")
@@ -128,15 +129,27 @@ class BraveVPNService : VpnService() {
 
             val builder = Builder()
                 .setSession(if (mode == "local") "MyInternet-Guard" else "MyInternet")
-                .setMtu(1280)
+                .setMtu(1420)
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
 
-            val useBridge = (mode == "local") || (FirewallManager.isEnabled(this) &&
-                FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY)
+            // 이 폰 보호 VPN + 내장 우회 직결 경로:
+            //  방화벽·광고차단이 모두 꺼져 있으면 TunFirewallBridge·Socks5Server(자바 2단 복사)를
+            //  건너뛰고 hev-socks5-tunnel 이 tun fd 를 직접 받아 127.0.0.1:10808(Xray socks-in)로 붙는다.
+            //  필터링이 필요할 때(방화벽 ON / 광고차단 ON)에는 기존 브리지 경로를 그대로 쓴다.
+            val xrayDirect = mode == "local" &&
+                XrayService.isCoreAlive() &&
+                !FirewallManager.isEnabled(this) &&
+                !FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)
 
-            if (useBridge) {
-                // 로컬 보호/동적 백그라운드 차단 모드에서는 본 앱만 제외하고 모든 앱을 TunFirewallBridge로 필터링
+            val useBridge = if (xrayDirect) false else (mode == "local") ||
+                (FirewallManager.isEnabled(this) &&
+                    FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY)
+
+            if (useBridge || mode == "local") {
+                // 로컬 보호 모드(브리지·직결 모두)에서는 본 앱만 제외하고 나머지 앱이 터널을 탄다.
+                // 직결에서도 내장 코어가 이 앱 프로세스 안에서 돌기 때문에, 이 앱을 VPN 예외로 두지 않으면
+                // 코어의 서버 연결이 다시 터널로 들어가는 루프가 생긴다.
                 builder.addDisallowedApplication(packageName)
             } else {
                 // 핫스팟 클라이언트 정적 모드(항상 차단/허용)에서는 VpnService.Builder로 적용
@@ -178,12 +191,18 @@ class BraveVPNService : VpnService() {
             var targetHost = host
             var targetPort = ServerService.PORT
             if (mode == "local") {
-                val ls = Socks5Server(0, "127.0.0.1")
-                ls.start()
-                localSocks = ls
-                localSocksInstance = ls
-                targetHost = "127.0.0.1"
-                targetPort = ls.boundPort
+                if (xrayDirect) {
+                    // 자바 SOCKS5 서버를 거치지 않고 내장 코어의 socks-in 으로 직접 연결한다.
+                    targetHost = EmbeddedXrayManager.DEFAULT_SOCKS_HOST
+                    targetPort = EmbeddedXrayManager.DEFAULT_SOCKS_PORT
+                } else {
+                    val ls = Socks5Server(0, "127.0.0.1")
+                    ls.start()
+                    localSocks = ls
+                    localSocksInstance = ls
+                    targetHost = "127.0.0.1"
+                    targetPort = ls.boundPort
+                }
             }
 
             val hevTunFd = if (useBridge) {
@@ -207,7 +226,7 @@ class BraveVPNService : VpnService() {
             cfg.writeText(
                 """
                 tunnel:
-                  mtu: 1280
+                  mtu: 1420
                   ipv4: 198.18.0.1
                 socks5:
                   address: $targetHost
@@ -235,9 +254,16 @@ class BraveVPNService : VpnService() {
             }
             started = true
             running = true
+            directLocalActive = xrayDirect
             currentActiveMode = mode
             lastError = ""
-            AppLog.i("vpn", "터널 시작: host=$targetHost:$targetPort mode=$mode fw=${FirewallManager.summaryText(this)}")
+            // 상태 표시줄(알림)에 직결 여부를 반영한다.
+            promoteForeground(mode)
+            AppLog.i(
+                "vpn",
+                "터널 시작: host=$targetHost:$targetPort mode=$mode 직결=$xrayDirect mtu=1420 " +
+                    "fw=${FirewallManager.summaryText(this)}"
+            )
             startStats(host, mode)
         } catch (t: Throwable) {
             lastError = t.message ?: t.javaClass.simpleName
@@ -250,14 +276,22 @@ class BraveVPNService : VpnService() {
     private fun startStats(host: String, mode: String) {
         statsThread = thread(isDaemon = true) {
             var recoverCount = 0
+            var coreMissCount = 0
             try {
                 while (!Thread.currentThread().isInterrupted && running) {
                     Thread.sleep(3000)
                     if (!running) break
                     val bridgeDead = tunBridge?.let { !it.isAlive() } ?: false
                     val socksDead = mode == "local" && (localSocks?.isHealthy() == false)
-                    if (bridgeDead || socksDead) {
-                        AppLog.e("vpn", "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead) → 자동 복구 시도")
+                    // 직결 모드는 내장 코어에 직접 불기 때문에, 코어가 죽으면 새 연결이 모두 막힌다.
+                    // 일시적인 재시작(프로필 교체 등)과 구분하려고 2회 연속(약 6초) 확인했을 때만 복구한다.
+                    val coreDead = directLocalActive && !XrayService.isCoreAlive()
+                    coreMissCount = if (coreDead) coreMissCount + 1 else 0
+                    if (bridgeDead || socksDead || coreMissCount >= 2) {
+                        AppLog.e(
+                            "vpn",
+                            "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead coreDead=$coreDead) → 자동 복구 시도"
+                        )
                         if (recoverCount < 3) {
                             recoverCount++
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -282,6 +316,7 @@ class BraveVPNService : VpnService() {
         statsThread?.interrupt()
         statsThread = null
         running = false
+        directLocalActive = false
         currentActiveMode = ""
         if (started) {
             started = false
@@ -318,6 +353,9 @@ class BraveVPNService : VpnService() {
         @Volatile var lastError = ""
         @Volatile var localSocksInstance: Socks5Server? = null
         @Volatile var activeBridge: TunFirewallBridge? = null
+
+        /** 이 폰 보호 VPN 이 브리지·자바 SOCKS5 없이 hev → 127.0.0.1:10808 로 직결 중인지. */
+        @Volatile var directLocalActive = false
 
         fun getStatsSafe(): LongArray? {
             if (!running) return null
