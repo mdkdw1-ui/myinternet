@@ -377,6 +377,23 @@ class XrayService : Service() {
         fun requestRestart(ctx: android.content.Context): Boolean {
             if (running || starting || transitioning) return false
             val active = EmbeddedXrayManager.getActiveProfile(ctx) ?: return false
+            return sendStart(ctx, active, "코어 자동 재시작 요청")
+        }
+
+        /**
+         * 네트워크가 바뀌어 서버로 나가던 소켓이 모두 죽었을 때 코어를 새 소켓으로 다시 띄운다.
+         * (XrayService.startCore 가 먼저 stopCore 를 부르므로 그대로 재시작이 된다.)
+         */
+        fun restartCore(ctx: android.content.Context): Boolean {
+            val active = EmbeddedXrayManager.getActiveProfile(ctx) ?: return false
+            return sendStart(ctx, active, "네트워크 변경 → 코어 재시작 요청")
+        }
+
+        private fun sendStart(
+            ctx: android.content.Context,
+            active: EmbeddedXrayManager.XrayProfile,
+            logText: String
+        ): Boolean {
             return try {
                 val intent = Intent(ctx, XrayService::class.java)
                     .setAction("start")
@@ -389,10 +406,10 @@ class XrayService : Service() {
                     AppLog.e("xray", "startForegroundService 거부 → startService 재시도: ${e.javaClass.simpleName}")
                     ctx.startService(intent)
                 }
-                AppLog.i("xray", "코어 자동 재시작 요청: ${active.name}")
+                AppLog.i("xray", "$logText: ${active.name}")
                 true
             } catch (t: Throwable) {
-                AppLog.e("xray", "코어 자동 재시작 요청 실패", t)
+                AppLog.e("xray", "$logText 실패", t)
                 false
             }
         }

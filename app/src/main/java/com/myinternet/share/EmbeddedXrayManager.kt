@@ -752,6 +752,23 @@ object EmbeddedXrayManager {
             }
         }
 
+        // 서버로 나가는 TCP 를 호텔 공유기·중국 NAT 가 조용히 끊어버리지 않도록 keepalive 를 조인다.
+        // 번들 코어(v26.11.9 · xtls/xray-core 676eaf6) 실측:
+        //  · infra/conf/transport_sockopt.go 의 SocketConfig 에는 tcpKeepAliveIdle/tcpKeepAliveInterval(초),
+        //    tcpUserTimeout(ms) 만 있고 tcpNoDelay 는 없다(모르는 키는 조용히 무시된다 — 넣지 않는다).
+        //  · 기본값은 코어가 쓰는 크롬 값(45초/45초, transport/internet/system_dialer.go)이라
+        //    유휴 45초 뒤에야 첫 keepalive 가 나간다 → 유휴 30초·간격 15초로 앞당긴다.
+        //  · tcpUserTimeout 120000ms: 회선이 죽었을 때 데이터가 2분 넘게 미확인 상태로 매달리지 않고
+        //    소켓이 오류로 끝나 앱이 새 연결을 걸게 한다(무응답 '먹통' 방지).
+        //  · `xray run -test` 로 이 JSON 이 v26.11.9 에서 "Configuration OK" 로 통과함을 확인했다.
+        stream.put(
+            "sockopt",
+            JSONObject()
+                .put("tcpKeepAliveIdle", 30)
+                .put("tcpKeepAliveInterval", 15)
+                .put("tcpUserTimeout", 120000)
+        )
+
         return JSONObject()
             .put("tag", "proxy")
             .put("protocol", "vless")
