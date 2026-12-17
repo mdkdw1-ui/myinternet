@@ -41,6 +41,22 @@ class BraveVPNService : VpnService() {
     private var pendingNetRecovery: Runnable? = null
     private var lastRecoveryAt = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
+    /**
+     * 터널 생성/정리 진입을 한 줄로 세운다. (v1.23)
+     *  · 망 복구·코어 재시작·사용자 조작이 동시에 겹치면 같은 pfd·hev 핸들에 두 번
+     *    TProxyStartService 가 들어가거나 이미 닫힌 fd 를 넘기는 일이 생긴다.
+     */
+    private val tunnelLock = Any()
+    /** 상태 표시줄 알림에 쓰는 속도 계산용 마지막 샘플. */
+    @Volatile private var lastStatsTx = 0L
+    @Volatile private var lastStatsRx = 0L
+    @Volatile private var lastStatsAt = 0L
+    @Volatile private var lastDownRate = 0L
+    @Volatile private var lastUpRate = 0L
+    /** 포그라운드 전환에 성공했는가 — 실패하면 터널을 만들지 않고 정리한다. */
+    @Volatile private var foregroundOk = false
+    /** 연결된 지 시각(화면의 유지 시간 표시용). */
+    @Volatile private var connectedAtElapsed = 0L
     /** 다시 붙일 때 쓰는 마지막 접속 호스트(로컬 모드는 항상 127.0.0.1). */
     private var activeHost = "127.0.0.1"
     private val PREFS_NAME = "vpn_prefs"
@@ -50,6 +66,20 @@ class BraveVPNService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        createChannels()
+    }
+
+    private fun createChannels() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(CHANNEL_VPN, "VPN 상태", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "연결 상태·실시간 속도·지연시간"
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(ch)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -75,6 +105,14 @@ class BraveVPNService : VpnService() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val mode = intent?.getStringExtra("mode") ?: prefs.getString(KEY_MODE, "udp") ?: "udp"
         promoteForeground(mode)
+        if (!foregroundOk) {
+            // Android 12+ 백그라운드 제한 등으로 상태 표시줄을 못 잡으면, 터널을 만들지 않고 바로 정리한다.
+            lastError = "상태 표시줄 알림을 띄울 수 없어 연결을 시작하지 못했습니다. 앱을 열어 다시 시도하세요."
+            AppLog.e("vpn", lastError)
+            stopTunnel()
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         var host = intent?.getStringExtra("host")
         if (mode == "local") {
@@ -104,31 +142,95 @@ class BraveVPNService : VpnService() {
     }
 
     private fun promoteForeground(mode: String = currentActiveMode) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel("vpn", "VPN 상태", NotificationManager.IMPORTANCE_LOW)
-        )
+        val n = buildNotification(mode)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(NOTIF_ID, n)
+            }
+            foregroundOk = true
+        } catch (t: Throwable) {
+            // Android 12+ 백그라운드 FGS 제한에 걸리면 여기서 예외가 나고, 예전에는 그대로 앱이 죽었다.
+            // 이제는 기록만 남기고 터널 시작 쪽에서 실패로 처리한다.
+            foregroundOk = false
+            lastError = "상태 표시줄 알림을 띄울 수 없습니다(${t.javaClass.simpleName})"
+            AppLog.e("vpn", lastError, t)
+        }
+    }
+
+    /** 상태 표시줄 알림: 연결 상태 + 실시간 속도 + 지연시간 + [연결 끄기]. */
+    private fun buildNotification(mode: String): Notification {
         val flags = StringBuilder()
-        if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS(DoH) ")
+        if (FeatureFlags.isEnabled(this, FeatureFlags.DNS_ENABLED)) flags.append("DNS ")
         if (FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)) flags.append("광고차단 ")
         if (FirewallManager.isEnabled(this)) flags.append("방화벽 ")
-        // 업스트림은 내장 우회(XrayService) 하나뿐이다.
         if (XrayService.isCoreAlive()) flags.append("내장우회 ")
         if (directLocalActive) flags.append("직결 ")
 
-        val title = if (mode == "local") "MyInternet 이 폰 보호 VPN" else "MyInternet VPN"
-        val n = Notification.Builder(this, "vpn")
+        val title = if (mode == "local") "MyInternet · 이 폰 보호 VPN" else "MyInternet VPN"
+        val latency = LatencyMonitor.last
+        val content = buildString {
+            append("↓ ").append(SpeedFormat.rate(lastDownRate))
+            append("  ↑ ").append(SpeedFormat.rate(lastUpRate))
+            if (latency.ms > 0) append("  ·  ").append(SpeedFormat.latency(latency.ms))
+        }
+        val subText = "활성: ${flags.toString().trim().ifEmpty { "기본" }}"
+
+        val stopIntent = Intent(this, BraveVPNService::class.java).setAction("stop")
+        val stopPending = PendingIntent.getService(
+            this, 11, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val openPending = PendingIntent.getActivity(
+            this, 12, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopAction = Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            "연결 끄기",
+            stopPending
+        ).build()
+
+        val builder = Notification.Builder(this, CHANNEL_VPN)
             .setContentTitle(title)
-            .setContentText("활성: ${flags.toString().trim().ifEmpty { "기본" }}")
+            .setContentText(content)
+            .setSubText(subText)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
-            .build()
-
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(2, n)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setContentIntent(openPending)
+            .addAction(stopAction)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
+        return builder.build()
+    }
+
+    /** 통계 스레드에서 3초마다 알림 속도·지연을 갱신한다(깜박임 없이 조용히). */
+    private fun refreshNotification() {
+        if (!running) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification(currentActiveMode.ifEmpty { "udp" }))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 누적 바이트에서 초당 속도를 계산한다. */
+    private fun updateRates(tx: Long, rx: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastStatsAt > 0L && now > lastStatsAt) {
+            val deltaMs = now - lastStatsAt
+            val downDelta = (rx - lastStatsRx).coerceAtLeast(0L)
+            val upDelta = (tx - lastStatsTx).coerceAtLeast(0L)
+            lastDownRate = downDelta * 1000L / deltaMs
+            lastUpRate = upDelta * 1000L / deltaMs
+        }
+        lastStatsTx = tx
+        lastStatsRx = rx
+        lastStatsAt = now
     }
 
     private fun detectGatewayHost(): String? {
@@ -148,7 +250,14 @@ class BraveVPNService : VpnService() {
         return null
     }
 
+    /**
+     * 터널 생성 입구. 생성·정리가 엇갈리지 않도록 직렬화한다(v1.23).
+     */
     private fun startTunnel(host: String, mode: String) {
+        synchronized(tunnelLock) { startTunnelLocked(host, mode) }
+    }
+
+    private fun startTunnelLocked(host: String, mode: String) {
         stopTunnel()
         LocalDnsMap.reset()
         try {
@@ -303,9 +412,24 @@ class BraveVPNService : VpnService() {
             directLocalActive = xrayDirect
             currentActiveMode = mode
             activeHost = host
+            activeHostText = if (mode == "local") "127.0.0.1" else host
+            connectedAtElapsed = SystemClock.elapsedRealtime()
+            lastStatsTx = 0L
+            lastStatsRx = 0L
+            lastStatsAt = 0L
+            lastDownRate = 0L
+            lastUpRate = 0L
+            LatencyMonitor.reset()
             lastError = ""
             // 상태 표시줄(알림)에 직결 여부를 반영한다.
             promoteForeground(mode)
+            if (!foregroundOk) {
+                lastError = "상태 표시줄 알림을 띄울 수 없어 연결을 중단했습니다."
+                AppLog.e("vpn", lastError)
+                stopTunnel()
+                stopSelf()
+                return
+            }
             AppLog.i(
                 "vpn",
                 "터널 시작: host=$targetHost:$targetPort mode=$mode 직결=$xrayDirect mtu=1420 " +
@@ -464,7 +588,9 @@ class BraveVPNService : VpnService() {
                 AppLog.i("vpn", "$reason → 쓸 수 있는 기반 망이 아직 없어 복구를 미릅니다")
                 return@Runnable
             }
-            recoverAfterNetworkChange(reason)
+            // 복구는 코어 재시작·터널 재생성(파일 쓰기·JNI·소켓)을 포함한다.
+            // 예전에는 메인 스레드에서 돌려 화면이 멈출(ANR) 수 있었다 → 작업 스레드로 보낸다.
+            thread(isDaemon = true, name = "vpn-recover") { recoverAfterNetworkChange(reason) }
         }
         pendingNetRecovery = runnable
         mainHandler.postDelayed(runnable, 2500)
@@ -530,7 +656,8 @@ class BraveVPNService : VpnService() {
                             "vpn",
                             "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead) → 자동 복구 시도"
                         )
-                        android.os.Handler(Looper.getMainLooper()).post {
+                        // 터널 재생성은 블로킹 작업(establish·JNI·파일) — 메인 스레드 대신 작업 스레드에서.
+                        thread(isDaemon = true, name = "vpn-rebuild") {
                             if (running) startTunnel(host, mode)
                         }
                         break
@@ -544,7 +671,12 @@ class BraveVPNService : VpnService() {
                     }
 
                     val s = getStatsSafe() ?: continue
-                    if (s.size >= 4) AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
+                    if (s.size >= 4) {
+                        updateRates(s[1], s[3])
+                        // 알림의 속도·지연시간을 함께 갱신한다(3초 주기).
+                        refreshNotification()
+                        AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
+                    }
                 }
             } catch (_: InterruptedException) {
             } catch (_: Throwable) {}
@@ -559,6 +691,12 @@ class BraveVPNService : VpnService() {
         running = false
         directLocalActive = false
         currentActiveMode = ""
+        activeHostText = ""
+        connectedAtElapsed = 0L
+        lastDownRate = 0L
+        lastUpRate = 0L
+        lastStatsAt = 0L
+        LatencyMonitor.reset()
         if (started) {
             started = false
             synchronized(jniLock) {
@@ -590,6 +728,8 @@ class BraveVPNService : VpnService() {
 
     companion object {
         private val jniLock = Any()
+        const val CHANNEL_VPN = "vpn"
+        const val NOTIF_ID = 2
         @Volatile var running = false
         @Volatile var currentActiveMode = ""
         @Volatile var lastError = ""
@@ -599,6 +739,47 @@ class BraveVPNService : VpnService() {
 
         /** 이 폰 보호 VPN 이 브리지·자바 SOCKS5 없이 hev → 127.0.0.1:10808 로 직결 중인지. */
         @Volatile var directLocalActive = false
+
+        /** 화면표시용: 현재 연결 상대(로컬 모드는 127.0.0.1). */
+        @Volatile var activeHostText: String = ""
+            private set
+
+        /** 화면표시용: 연결 유지 시간(ms). 끊기면 0. */
+        fun connectedMillis(): Long {
+            val svc = instance ?: return 0L
+            val startedAt = svc.connectedAtElapsed
+            if (startedAt <= 0L || !running) return 0L
+            return (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+        }
+
+        /** 화면·알림 표시용 초당 속도(byte/s). */
+        fun rates(): Pair<Long, Long> {
+            val svc = instance ?: return 0L to 0L
+            return svc.lastDownRate to svc.lastUpRate
+        }
+
+        /**
+         * 터널을 지금 상태로 다시 만든다(자가 진단·복구용).
+         * @return 실제로 요청했으면 true
+         */
+        fun requestReattach(ctx: Context): Boolean {
+            val svc = instance
+            if (svc == null || !running) return false
+            val mode = currentActiveMode.ifEmpty { "local" }
+            val host = svc.activeHost.ifEmpty { "127.0.0.1" }
+            // 재부착 전에 코어가 죽어 있으면 먼저 깨운다(죽은 10808 로 붙으면 모든 연결이 막힌다).
+            if (mode == "local" && !XrayService.isCoreAlive()) {
+                XrayService.requestRestart(ctx)
+            }
+            val weak = java.lang.ref.WeakReference(svc)
+            thread(isDaemon = true, name = "vpn-reattach") {
+                val target = weak.get() ?: return@thread
+                if (!running) return@thread
+                AppLog.i("vpn", "요청에 의해 터널을 다시 만듭니다(mode=$mode host=$host)")
+                target.startTunnel(host, mode)
+            }
+            return true
+        }
 
         /**
          * 내장 코어가 새로 살아났을 때 호출된다(XrayService.startCore 성공 직후).
@@ -619,10 +800,13 @@ class BraveVPNService : VpnService() {
                 } catch (_: Throwable) {}
                 return
             }
-            Handler(Looper.getMainLooper()).post {
-                if (running && currentActiveMode == "local" && !directLocalActive && svc.activeHost.isNotEmpty()) {
+            // 터널 재생성은 블로킹이므로 작업 스레드에서(예전: 메인 스레드 → UI 멈췄).
+            val weak = java.lang.ref.WeakReference(svc)
+            thread(isDaemon = true, name = "vpn-reattach") {
+                val target = weak.get() ?: return@thread
+                if (running && currentActiveMode == "local" && !directLocalActive && target.activeHost.isNotEmpty()) {
                     AppLog.i("vpn", "내장 코어 준비됨 → 직결(tun→10808) 경로로 다시 붙입니다")
-                    svc.startTunnel(svc.activeHost, "local")
+                    target.startTunnel(target.activeHost, "local")
                 }
             }
         }

@@ -79,5 +79,20 @@
                 <action android:name="android.net.VpnService" />
             </intent-filter>
         </service>
+
+        <!-- v1.23: 알림창 빠른 설정 타일에서 한 번 눌러 연결/해제 -->
+        <service
+            android:name=".VpnTileService"
+            android:exported="true"
+            android:label="MyInternet VPN"
+            android:icon="@drawable/app_icon"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
     </application>
 </manifest>

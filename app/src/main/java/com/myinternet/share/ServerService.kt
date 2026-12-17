@@ -64,11 +64,17 @@ class ServerService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         AppLog.i("srv", "onTaskRemoved - 서버 백그라운드 유지")
         if (running) {
-            val restartIntent = Intent(applicationContext, ServerService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(restartIntent)
-            } else {
-                startService(restartIntent)
+            // Android 12+ 에서는 백그라운드에서 FGS 를 시작하면 예외가 나고, 예전에는 그대로 크래시했다.
+            // 실패해도 이미 떠 있는 이 서비스는 살아 있으므로 삼키고 기록만 남긴다.
+            try {
+                val restartIntent = Intent(applicationContext, ServerService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(restartIntent)
+                } else {
+                    startService(restartIntent)
+                }
+            } catch (t: Throwable) {
+                AppLog.e("srv", "onTaskRemoved 재시작 거부: ${t.javaClass.simpleName}", t)
             }
         }
         super.onTaskRemoved(rootIntent)

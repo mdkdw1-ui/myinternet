@@ -32,20 +32,28 @@ object EmbeddedXrayManager {
         val error: String = ""
     )
 
+    /**
+     * 저장된 프로필 목록. (v1.23)
+     * 읽을 때 [ProfileSanitizer] 를 거쳐 중복·깨진 항목이 화면과 연결 경로에 섞이지 않게 한다.
+     * (실제 저장소 정리는 [repairProfiles] — 앱 시작·진단 복구 때 한 번 수행)
+     */
     fun getProfiles(ctx: Context): List<XrayProfile> {
+        return ProfileSanitizer.sanitize(readRecords(ctx)).kept.map(::toProfile)
+    }
+
+    private fun readRecords(ctx: Context): List<ProfileRecord> {
         val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_PROFILES, "[]") ?: "[]"
-        val out = ArrayList<XrayProfile>()
+        val out = ArrayList<ProfileRecord>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id").trim()
                 val uri = o.optString("uri").trim()
-                if (id.isEmpty() || uri.isEmpty()) continue
+                if (uri.isEmpty()) continue
                 out.add(
-                    XrayProfile(
-                        id = id,
+                    ProfileRecord(
+                        id = o.optString("id").trim(),
                         name = o.optString("name", "프로필"),
                         protocol = o.optString("protocol", "vless"),
                         uri = uri,
@@ -56,6 +64,55 @@ object EmbeddedXrayManager {
             }
         } catch (_: Throwable) {}
         return out
+    }
+
+    private fun toProfile(r: ProfileRecord): XrayProfile = XrayProfile(
+        id = r.id,
+        name = r.name,
+        protocol = r.protocol,
+        uri = r.uri,
+        summary = r.summary,
+        warning = r.warning
+    )
+
+    private fun toRecord(p: XrayProfile): ProfileRecord = ProfileRecord(
+        id = p.id,
+        name = p.name,
+        protocol = p.protocol,
+        uri = p.uri,
+        summary = p.summary,
+        warning = p.warning
+    )
+
+    /**
+     * 아직 저장소에 남아 있는 중복·깨진 항목(정리 전 상태). 자가 진단이 "정리 필요"를 판단할 때 쓴다.
+     */
+    fun pendingCleanup(ctx: Context): ProfileSanitizer.Result =
+        ProfileSanitizer.sanitize(readRecords(ctx))
+
+    /**
+     * 저장된 프로필 목록을 실제로 정리한다: 중복(같은 링크, 이름만 다름) 제거,
+     * id/링크가 깨진 항목 복구, 지원하지 않는 프로토콜 제거, 활성 id 정합.
+     * @return 사용자에게 보여줄 정리 결과 한 줄
+     */
+    fun repairProfiles(ctx: Context): String {
+        val result = ProfileSanitizer.sanitize(readRecords(ctx))
+        if (result.changed) {
+            saveProfiles(ctx, result.kept.map(::toProfile))
+            AppLog.i(
+                "xray",
+                "프로필 정리: 남김 ${result.kept.size} · 중복 ${result.duplicateCount} · " +
+                    "제거 ${result.dropped.size} · id 복구 ${result.repairedIds}"
+            )
+        }
+        val before = getActiveProfileId(ctx)
+        val after = ProfileSanitizer.resolveActiveId(result.kept, before)
+        if (after != before) setActiveProfileId(ctx, after)
+        return if (result.changed) {
+            "프로필 정리 완료 — 남김 ${result.kept.size}개(중복 ${result.duplicateCount}건, 깨진 항목 ${result.dropped.size}건 제거)"
+        } else {
+            "프로필 ${result.kept.size}개 · 정리할 항목 없음"
+        }
     }
 
     private fun saveProfiles(ctx: Context, list: List<XrayProfile>) {
@@ -138,7 +195,9 @@ object EmbeddedXrayManager {
                 val parsed = parseProfile(item)
                 // JSON 빌드 사전 검증
                 buildXrayConfigJson(parsed.uri, DEFAULT_SOCKS_PORT)
-                current.removeAll { it.uri == parsed.uri }
+                // 같은 서버 링크를 이름만 바꿔 다시 붙여넣어도 목록이 늘지 않게 한다(#이름은 무시).
+                val key = ProfileSanitizer.uriKey(parsed.uri)
+                current.removeAll { ProfileSanitizer.uriKey(it.uri) == key }
                 current.add(0, parsed)
                 imported.add(parsed)
                 if (parsed.warning.isNotEmpty()) {

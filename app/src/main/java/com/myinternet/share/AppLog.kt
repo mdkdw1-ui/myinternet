@@ -187,14 +187,35 @@ object AppLog {
         } catch (e: Exception) { "(읽기 실패: ${e.message})" }
     }
 
-    /** 파일 끝에서 maxLines 줄만 읽는다(큰 로그도 OOM 없이). */
+    /** 파일 끝에서 maxLines 줄만 읽는다(큰 로그도 OOM 없이 — 512KB 만 읽는다). */
     fun readTail(ctx: Context, name: String, maxLines: Int): String = synchronized(fileLock) {
         try {
             val f = File(ctx.filesDir, name)
             if (!f.exists()) return "(없음)"
-            val all = f.readLines()
-            all.takeLast(maxLines).joinToString("\n")
-        } catch (e: Exception) { "(읽기 실패: ${e.message})" }
+            readTailFile(f, maxLines)
+        } catch (e: Exception) {
+            "(읽기 실패: ${e.message})"
+        }
+    }
+
+    private fun readTailFile(f: File, maxLines: Int): String {
+        val maxBytes = 512L * 1024L
+        java.io.RandomAccessFile(f, "r").use { raf ->
+            val len = raf.length()
+            val start = (len - maxBytes).coerceAtLeast(0L)
+            raf.seek(start)
+            val buf = ByteArray((len - start).toInt())
+            raf.readFully(buf)
+            var text = String(buf, Charsets.UTF_8)
+            if (start > 0L) {
+                // 중간에서 시작했으면 첫 줄이 잘렸을 수 있다.
+                val nl = text.indexOf('\n')
+                if (nl >= 0) text = text.substring(nl + 1)
+            }
+            val lines = text.lineSequence().toList()
+            return if (lines.size <= maxLines) lines.joinToString("\n")
+            else lines.subList(lines.size - maxLines, lines.size).joinToString("\n")
+        }
     }
 
     private fun runCmdWithTimeout(cmd: Array<String>): String {

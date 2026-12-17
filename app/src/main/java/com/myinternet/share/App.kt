@@ -18,6 +18,10 @@ class App : Application() {
         try {
             UpstreamProxyManager.disableIfXrayStopped(this)
         } catch (_: Throwable) {}
+        // 저장된 우회 프로필의 중복·깨진 항목을 한 번 정리한다(앱 업데이트를 거치며 쌓인 것).
+        try {
+            EmbeddedXrayManager.repairProfiles(this)
+        } catch (_: Throwable) {}
     }
 
     companion object {

@@ -12,8 +12,8 @@ android {
         applicationId = "com.myinternet.share"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.22"
+        versionCode = 6
+        versionName = "1.23"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -69,4 +69,16 @@ dependencies {
     implementation("com.wireguard.android:tunnel:1.0.20230706")
 
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+
+    // v1.23: 핵심 로직(프로필 정리·SOCKS5 조립·판정 문구·Xray 설정 생성) 단위 테스트
+    testImplementation("junit:junit:4.13.2")
+    // 단위 테스트(JVM)에서 안드로이드 스텁 대신 실제 org.json 구현을 쓰기 위한 의존성
+    testImplementation("org.json:json:20240303")
+}
+
+// CI(GitHub Actions)는 `gradle assembleRelease` 만 호출한다.
+// 이 저장소의 GitHub App 에는 워크플로 파일 수정 권한이 없어 build.yml 에 단계를 추가할 수 없으므로,
+// 릴리스 빌드가 항상 단위 테스트를 먼저 통과하도록 여기서 묶는다(테스트 실패 = 빌드 실패).
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    dependsOn("testReleaseUnitTest")
 }
