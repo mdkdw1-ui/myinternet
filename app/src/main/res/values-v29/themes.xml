@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- v1.30: 다크모드 기기에서도 자동 반전(force dark)으로 대비가 깨지지 않게 막는다.
+         이 앱은 모든 색을 코드에서 명시하므로 알림/다이얼로그까지 같은 밝은 테마로 통일한다. -->
+    <style name="Theme.MyInternet" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#0B4F5C</item>
+        <item name="android:colorPrimaryDark">#0B2239</item>
+        <item name="android:colorAccent">#0E6E73</item>
+        <item name="android:windowBackground">#EEF1F6</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

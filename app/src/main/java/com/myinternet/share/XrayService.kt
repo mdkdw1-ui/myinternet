@@ -21,6 +21,13 @@ class XrayService : Service() {
     @Volatile private var coreThread: Thread? = null
     @Volatile private var stopRequested = false
 
+    /**
+     * v1.30: 코어 세대 번호. 프로필 전환·재시작으로 이전 코어 스레드를 깨운 직후에도 그 스레드가
+     * 잠깐 더 살아 있어 새 코어의 상태(running/controllerRef/UpstreamProxy)를 덮어쓰거나 stopSelf 로
+     * 서비스를 내려버리는 경쟁(race)을 막는다. 자기 세대가 아니면 아무 상태도 건드리지 않는다.
+     */
+    @Volatile private var coreGeneration = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -78,6 +85,7 @@ class XrayService : Service() {
 
     private fun startCore(profile: EmbeddedXrayManager.XrayProfile) {
         stopCore(disableUpstream = false)
+        val gen = coreGeneration
         stopRequested = false
         transitioning = true
         starting = true
@@ -115,6 +123,7 @@ class XrayService : Service() {
                     profile.uri
                 }
 
+                if (gen != coreGeneration) return@thread
                 val configJson = try {
                     EmbeddedXrayManager.buildXrayConfigJson(
                         effectiveUri,
@@ -122,12 +131,14 @@ class XrayService : Service() {
                         filesDir
                     )
                 } catch (t: Throwable) {
-                    lastError = t.message ?: "설정 JSON 생성 실패"
                     AppLog.e("xray", "설정 생성 실패", t)
-                    transitioning = false
-                    starting = false
-                    clearUpstream()
-                    stopSelf()
+                    if (gen == coreGeneration) {
+                        lastError = t.message ?: "설정 JSON 생성 실패"
+                        transitioning = false
+                        starting = false
+                        clearUpstream()
+                        stopSelf()
+                    }
                     return@thread
                 }
 
@@ -160,6 +171,15 @@ class XrayService : Service() {
 
                 val ctrl = newCtrlMethod.invoke(null, callbackProxy)
                     ?: throw IllegalStateException("CoreController 생성 실패")
+                if (gen != coreGeneration) {
+                    // 그 사이 새 코어가 시작됐다 — 이 컨트롤러는 조용히 내린다.
+                    try {
+                        ctrl.javaClass.methods.firstOrNull { it.name == "stopLoop" && it.parameterTypes.isEmpty() }
+                            ?.invoke(ctrl)
+                    } catch (_: Throwable) {
+                    }
+                    return@thread
+                }
                 controller = ctrl
                 controllerRef = ctrl
 
@@ -185,7 +205,17 @@ class XrayService : Service() {
                 }
 
                 val ready = waitForSocksPort(EmbeddedXrayManager.DEFAULT_SOCKS_HOST, EmbeddedXrayManager.DEFAULT_SOCKS_PORT, 6000)
-                if (stopRequested) return@thread
+                if (stopRequested || gen != coreGeneration) {
+                    // 이 스레드가 컨트롤러를 잡은 직후 새 세대로 넘어간 경합이라면
+                    // 예전 코어 루프가 포트를 붙잡고 남지 않도록 조용히 내린다.
+                    if (gen != coreGeneration) {
+                        try {
+                            ctrl.javaClass.methods.firstOrNull { it.name == "stopLoop" && it.parameterTypes.isEmpty() }?.invoke(ctrl)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    return@thread
+                }
 
                 if (!ready) {
                     val tail = AppLog.readTail(this, EmbeddedXrayManager.XRAY_LOG, 25)
@@ -200,6 +230,7 @@ class XrayService : Service() {
                     stopSelf()
                     return@thread
                 }
+                if (gen != coreGeneration) return@thread
 
                 socksPort = EmbeddedXrayManager.DEFAULT_SOCKS_PORT
                 UpstreamProxyManager.setEndpoint(
@@ -219,6 +250,8 @@ class XrayService : Service() {
                 // 프로필 전환·재시작 중에 VPN 이 예전 경로(브리지/직결)에 머물러 있으면 붙여준다.
                 BraveVPNService.recheckLocalAttachment(this)
             } catch (t: Throwable) {
+                // 이미 새 코어(다른 세대)로 넘어갔으면 이 예전 스레드는 아무것도 건드리지 않는다.
+                if (gen != coreGeneration) return@thread
                 val root = if (t is InvocationTargetException) t.targetException ?: t else t
                 val msg = when (root) {
                     is ClassNotFoundException -> "libv2ray.aar 라이브러리가 빌드에 포함되지 않았습니다."
@@ -259,9 +292,11 @@ class XrayService : Service() {
 
     private fun stopCore(disableUpstream: Boolean = true) {
         stopRequested = true
+        coreGeneration++
         transitioning = true
         running = false
         starting = false
+        val oldThread = coreThread
         val c = controller
         controller = null
         controllerRef = null
@@ -272,7 +307,14 @@ class XrayService : Service() {
                 AppLog.e("xray", "stopLoop 오류", t)
             }
         }
-        coreThread?.interrupt()
+        oldThread?.interrupt()
+        // 예전 스레드가 상태를 정리할 틈을 잠깐 준다(스스로를 join 하지는 않는다).
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            try {
+                oldThread.join(250L)
+            } catch (_: InterruptedException) {
+            }
+        }
         coreThread = null
 
         if (disableUpstream) clearUpstream()

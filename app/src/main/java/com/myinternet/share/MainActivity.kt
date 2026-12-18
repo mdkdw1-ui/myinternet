@@ -1,6 +1,8 @@
 package com.myinternet.share
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -15,8 +17,10 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import com.google.zxing.integration.android.IntentIntegrator
 import com.google.zxing.integration.android.IntentResult
@@ -69,6 +73,8 @@ class MainActivity : Activity() {
     private lateinit var qrView: ImageView
 
     // ── 히어로(상태) 카드 ──────────────────────────────────────────────
+    private lateinit var heroCard: LinearLayout
+    private lateinit var heroDot: View
     private lateinit var tvState: TextView
     private lateinit var tvStateSub: TextView
     private lateinit var tvModeChip: TextView
@@ -77,8 +83,26 @@ class MainActivity : Activity() {
     private lateinit var tvUp: TextView
     private lateinit var tvPing: TextView
     private lateinit var tvSession: TextView
+    private lateinit var tvRecentEvent: TextView
+    private var statePulse: ObjectAnimator? = null
+    @Volatile private var heroTone: HeroTone = HeroTone.IDLE
     private var advancedBody: LinearLayout? = null
     private var advancedArrow: TextView? = null
+
+    // ── v1.30: 화면 고급화용 칩·토큰 ──────────────────────────────────
+    private var tvTempChip: TextView? = null
+    private var tvTempGradeCounts: TextView? = null
+    private var tvFwChip: TextView? = null
+    private var tvXrayChip: TextView? = null
+    private val featureChips = HashMap<String, TextView>()
+    /** 임시 OpenVPN 예약 연결 취소 토큰(끊기 직후 뒤늦은 연결 방지). */
+    private val tempConnectSeq = RequestGate()
+    @Volatile private var pendingTempSeq: Int = 0
+    @Volatile private var tempConnectPending = false
+    /** 모드 전환·방화벽 재적용처럼 잠시 뒤 다시 시작하는 VPN 작업의 취소 토큰. */
+    private val vpnStartGate = RequestGate()
+    @Volatile private var pendingVpnStart = false
+    private var tempDialogFilter: TempGradeFilter = TempGradeFilter.ALL
 
     private var firewallStatusTv: TextView? = null
     private var swFirewallMain: Switch? = null
@@ -120,11 +144,48 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setupSystemBars()
         OpenVpnController.init(this)
         OpenVpnController.addStateListener(openVpnListener)
         requestNecessaryPermissions()
         buildPremiumUI()
+        // v1.30: 화면 회전 등으로 다시 만들어질 때 사용자가 넣은 값·권한 대기 호스트를 복원한다.
+        if (savedInstanceState != null) {
+            savedInstanceState.getString("host")?.let { if (it.isNotBlank()) hostEt.setText(it) }
+            savedInstanceState.getString("check_url")?.let { if (it.isNotBlank()) tempCheckUrlEt?.setText(it) }
+            savedInstanceState.getString("pending_host")?.let { pendingHost = it }
+            savedInstanceState.getBoolean("is_connecting").let { if (it) isConnecting = true }
+            if (isConnecting) {
+                // 회전 직후 결과가 안 돌아와도 '연결 중' 에 갇히지 않게 기존 타임아웃을 다시 건다.
+                uiHandler.postDelayed(timeoutRunnable, 15000)
+            }
+        }
         startStatsUpdater()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        try {
+            if (this::hostEt.isInitialized) outState.putString("host", hostEt.text?.toString() ?: "")
+            tempCheckUrlEt?.text?.toString()?.let { outState.putString("check_url", it) }
+            outState.putString("pending_host", pendingHost)
+            outState.putBoolean("is_connecting", isConnecting)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.30: 어두운 헤더·밝은 본문에 맞춘 시스템 바 색·아이콘 명암. */
+    @Suppress("DEPRECATION")
+    private fun setupSystemBars() {
+        try {
+            window.statusBarColor = UiTheme.NAVY_DEEP
+            window.navigationBarColor = UiTheme.BG
+            var flags = window.decorView.systemUiVisibility
+            flags = flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            window.decorView.systemUiVisibility = flags
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onResume() {
@@ -144,6 +205,13 @@ class MainActivity : Activity() {
             resumeCheckPending = false
             uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 300)
         }
+    }
+
+    override fun onPause() {
+        // 백그라운드에서는 상태 점 점멸을 멈춰 배터리를 아낀다(재개 시 refresh 가 다시 켬).
+        try { statePulse?.cancel() } catch (_: Throwable) {}
+        if (this::heroDot.isInitialized) heroDot.alpha = 1f
+        super.onPause()
     }
 
     private fun requestNecessaryPermissions() {
@@ -245,10 +313,11 @@ class MainActivity : Activity() {
         // 화면 최상단 고정 헤더: 스크롤해도 우측 상단 [연결 끊기] 버튼이 항상 보인다.
         val headerWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(UiKit.BG)
+            setBackground(UiKit.gradient(this@MainActivity, intArrayOf(UiTheme.NAVY_DEEP, 0xFF143C55.toInt()), 0f))
+            elevation = UiKit.dp(this@MainActivity, 4f).toFloat()
             setPadding(
-                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 12f),
-                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 4f)
+                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 10f),
+                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 10f)
             )
         }
         headerWrap.addView(buildHeaderRow())
@@ -265,7 +334,11 @@ class MainActivity : Activity() {
         root.addView(buildHeroCard(), LinearLayout.LayoutParams(-1, -2))
 
         // ── 주 동작: 이 폰 보호 VPN ──────────────────────────────────────
-        btnLocalGuard = UiKit.button(this, "이 폰 보호 VPN 켜기", UiKit.ACCENT_DARK, heightDp = 56f, sizeSp = 15f).apply {
+        btnLocalGuard = UiKit.gradientButton(
+            this, "이 폰 보호 VPN 켜기",
+            intArrayOf(UiTheme.ACCENT_DARK, UiTheme.ACCENT),
+            heightDp = 56f, sizeSp = 15f, radiusDp = 18f, elevationDp = 4f
+        ).apply {
             setOnClickListener { toggleLocalGuard() }
         }
         root.addView(btnLocalGuard, LinearLayout.LayoutParams(-1, UiKit.dp(this@MainActivity, 56f)).apply {
@@ -274,7 +347,7 @@ class MainActivity : Activity() {
 
         // ── 핫스팟 클라이언트 연결(데이터 폰을 거쳐 나가기) ────────────────
         root.addView(
-            UiKit.sectionTitle(this, "데이터 폰(핫스팟)을 거쳐 연결", topDp = 20f),
+            UiKit.sectionHeader(this, "데이터 폰(핫스팟)을 거쳐 연결", topDp = 20f),
             LinearLayout.LayoutParams(-1, -2)
         )
 
@@ -286,11 +359,12 @@ class MainActivity : Activity() {
             setText(NetUtil.serverHost(this@MainActivity))
             setTextColor(UiKit.INK)
             setHintTextColor(UiKit.INK_FAINT)
-            setBackground(UiKit.rounded(this@MainActivity, 12f, UiKit.SURFACE, 1f, 0xFFE0E6ED.toInt()))
+            setBackground(UiKit.rounded(this@MainActivity, 14f, UiKit.SURFACE, 1f, UiKit.BORDER))
+            elevation = UiKit.dp(this@MainActivity, 1f).toFloat()
             setPadding(UiKit.dp(this@MainActivity, 14f), UiKit.dp(this@MainActivity, 10f),
                 UiKit.dp(this@MainActivity, 14f), UiKit.dp(this@MainActivity, 10f))
         }
-        root.addView(hostEt, LinearLayout.LayoutParams(-1, UiKit.dp(this@MainActivity, 44f)))
+        root.addView(hostEt, LinearLayout.LayoutParams(-1, UiKit.dp(this@MainActivity, 46f)))
 
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -329,16 +403,16 @@ class MainActivity : Activity() {
         })
 
         // ── 내장 우회 ────────────────────────────────────────────────────
-        root.addView(UiKit.sectionTitle(this, "중국 우회"), LinearLayout.LayoutParams(-1, -2))
+        root.addView(UiKit.sectionHeader(this, "중국 우회"), LinearLayout.LayoutParams(-1, -2))
         root.addView(buildEmbeddedXrayCard(),
             LinearLayout.LayoutParams(-1, -2))
 
-        root.addView(UiKit.sectionTitle(this, "차단 우회용 임시 OPENVPN", topDp = 16f),
+        root.addView(UiKit.sectionHeader(this, "차단 우회용 임시 OPENVPN", topDp = 16f),
             LinearLayout.LayoutParams(-1, -2))
         root.addView(buildTempOpenVpnCard(), LinearLayout.LayoutParams(-1, -2))
 
         // ── 보호 기능 ────────────────────────────────────────────────────
-        root.addView(UiKit.sectionTitle(this, "보호 기능"), LinearLayout.LayoutParams(-1, -2))
+        root.addView(UiKit.sectionHeader(this, "보호 기능"), LinearLayout.LayoutParams(-1, -2))
         addProtectionCards(root)
         addUtilRow(root)
         addAdvancedSection(root)
@@ -359,9 +433,12 @@ class MainActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(UiKit.dp(this@MainActivity, 4f), 0, UiKit.dp(this@MainActivity, 4f), 0)
-            addView(UiKit.text(this@MainActivity, "MyInternet", 21f, UiKit.NAVY, bold = true),
-                LinearLayout.LayoutParams(0, -2, 1f))
+            addView(UiKit.dot(this@MainActivity, 10f, 0xFF4DD0C8.toInt()), LinearLayout.LayoutParams(
+                UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 10f)
+            ).apply { rightMargin = UiKit.dp(this@MainActivity, 8f) })
+            addView(UiKit.text(this@MainActivity, "MyInternet", 20f, Color.WHITE, bold = true).apply {
+                letterSpacing = 0.01f
+            }, LinearLayout.LayoutParams(0, -2, 1f))
             btnHeaderDisconnect = Button(this@MainActivity).apply {
                 text = "연결 끊기"
                 textSize = 12f
@@ -369,24 +446,25 @@ class MainActivity : Activity() {
                 setTypeface(null, Typeface.BOLD)
                 minHeight = 0
                 minimumHeight = 0
+                stateListAnimator = null
                 setPadding(UiKit.dp(this@MainActivity, 12f), 0, UiKit.dp(this@MainActivity, 12f), 0)
-                setBackground(UiKit.rounded(this@MainActivity, 12f, 0xFFE3EAF2.toInt()))
-                setTextColor(UiKit.INK_FAINT)
+                setBackground(UiKit.withRipple(this@MainActivity, UiKit.rounded(this@MainActivity, 13f, 0x26FFFFFF, 1f, 0x40FFFFFF)))
+                setTextColor(0xBFF3FFFFFF.toInt())
                 isEnabled = false
                 setOnClickListener { disconnectAllConnections() }
             }
             addView(btnHeaderDisconnect, LinearLayout.LayoutParams(-2, UiKit.dp(this@MainActivity, 36f)).apply {
                 rightMargin = UiKit.dp(this@MainActivity, 8f)
             })
-            addView(UiKit.chip(this@MainActivity, "v" + appVersionName(), 0xFFE8EEF5.toInt(), UiKit.ACCENT_DARK))
+            addView(UiKit.chip(this@MainActivity, "v" + appVersionName(), Color.WHITE, 0x26FFFFFF, 0x40FFFFFF))
         }
     }
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.29"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.30"
         } catch (_: Throwable) {
-            "1.29"
+            "1.30"
         }
     }
 
@@ -397,28 +475,55 @@ class MainActivity : Activity() {
     private fun buildHeroCard(): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackground(UiKit.gradient(this@MainActivity, UiKit.HERO_COLORS, 22f))
+            setBackground(UiKit.gradient(this@MainActivity, UiKit.HERO_COLORS, 22f, 1f, 0x1FFFFFFF))
             elevation = UiKit.dp(this@MainActivity, 6f).toFloat()
             setPadding(
                 UiKit.dp(this@MainActivity, 20f), UiKit.dp(this@MainActivity, 18f),
                 UiKit.dp(this@MainActivity, 20f), UiKit.dp(this@MainActivity, 16f)
             )
         }
+        heroCard = card
 
-        tvState = UiKit.text(this, "○ 대기 중", 20f, Color.WHITE, bold = true)
-        tvStateSub = UiKit.text(this, "아래 버튼을 눌러 시작하세요", 12f, 0xCCFFFFFF.toInt())
-        tvStateSub.setPadding(0, UiKit.dp(this@MainActivity, 5f), 0, 0)
-
-        val chipRow = LinearLayout(this).apply {
+        // 상태 점(연결 중엔 깜빡임) + 상태 제목
+        val stateRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heroDot = UiKit.dot(this, 11f, UiTheme.dotColor(HeroTone.IDLE))
+        tvState = UiKit.text(this, "○ 대기 중", 20f, Color.WHITE, bold = true).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        stateRow.addView(heroDot)
+        stateRow.addView(tvState, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            leftMargin = UiKit.dp(this@MainActivity, 9f)
+        })
+        tvStateSub = UiKit.text(this, "아래 버튼을 눌러 시작하세요", 12f, UiTheme.ON_GRADIENT_DIM).apply {
+            setPadding(UiKit.dp(this@MainActivity, 20f), UiKit.dp(this@MainActivity, 5f), 0, 0)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        // 칩 줄 — 작은 화면에서도 잘리지 않게 가로 스크롤
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
             setPadding(0, UiKit.dp(this@MainActivity, 12f), 0, 0)
         }
-        tvModeChip = UiKit.chip(this, "꺼짐", Color.WHITE, 0x33FFFFFF)
-        tvProfileChip = UiKit.chip(this, "프로필 없음", Color.WHITE, 0x33FFFFFF)
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        // 어두운 반투명 배경 + 얇은 흰 보더 — 밝은 그라디언트 끝(초록·주황·파랑) 위에서도 흰 글씨 대비 4.5:1 이상.
+        tvModeChip = UiKit.chip(this, "꺼짐", Color.WHITE, UiTheme.HERO_CHIP_BG, 0x40FFFFFF)
+        tvProfileChip = UiKit.chip(this, "프로필 없음", Color.WHITE, UiTheme.HERO_CHIP_BG, 0x40FFFFFF)
+        tvProfileChip.maxWidth = UiKit.dp(this@MainActivity, 220f)
         chipRow.addView(tvModeChip)
         chipRow.addView(tvProfileChip, LinearLayout.LayoutParams(-2, -2).apply {
             leftMargin = UiKit.dp(this@MainActivity, 6f)
         })
+        chipScroll.addView(chipRow, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
 
         val metrics = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -434,8 +539,17 @@ class MainActivity : Activity() {
         metrics.addView(upCol, LinearLayout.LayoutParams(0, -2, 1f))
         metrics.addView(pingCol, LinearLayout.LayoutParams(0, -2, 1f))
 
-        tvSession = UiKit.text(this, "세션 —", 10f, 0x99FFFFFF.toInt())
-        tvSession.setPadding(0, UiKit.dp(this@MainActivity, 12f), 0, 0)
+        tvSession = UiKit.text(this, "세션 —", 10f, UiTheme.ON_GRADIENT_FAINT).apply {
+            setPadding(0, UiKit.dp(this@MainActivity, 12f), 0, 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        // v1.30: 최근 성공/실패 이유를 한 줄로 — 상태 배너 아래에 바로 보인다.
+        tvRecentEvent = UiKit.text(this, "최근 이벤트 없음", 10f, UiTheme.ON_GRADIENT_FAINT).apply {
+            setPadding(0, UiKit.dp(this@MainActivity, 7f), 0, 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -455,11 +569,12 @@ class MainActivity : Activity() {
             leftMargin = UiKit.dp(this@MainActivity, 6f)
         })
 
-        card.addView(tvState)
+        card.addView(stateRow)
         card.addView(tvStateSub)
-        card.addView(chipRow)
+        card.addView(chipScroll)
         card.addView(metrics)
         card.addView(tvSession)
+        card.addView(tvRecentEvent)
         card.addView(actionRow)
         return card
     }
@@ -471,7 +586,8 @@ class MainActivity : Activity() {
             isAllCaps = false
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setBackground(UiKit.rounded(this@MainActivity, 11f, 0x26FFFFFF))
+            stateListAnimator = null
+            setBackground(UiKit.withRipple(this@MainActivity, UiKit.rounded(this@MainActivity, 12f, UiTheme.HERO_BUTTON_BG, 1f, 0x33FFFFFF)))
             minHeight = 0
             minimumHeight = 0
             setPadding(UiKit.dp(this@MainActivity, 4f), 0, UiKit.dp(this@MainActivity, 4f), 0)
@@ -486,6 +602,7 @@ class MainActivity : Activity() {
             text = "방화벽 (실행 중인 앱만 허용)"
             textSize = 14f
             setTextColor(UiKit.INK)
+            setTypeface(null, Typeface.BOLD)
             isChecked = FirewallManager.isEnabled(this@MainActivity)
             setOnCheckedChangeListener { _, isChecked ->
                 if (suppressFwSwitch) return@setOnCheckedChangeListener
@@ -495,6 +612,13 @@ class MainActivity : Activity() {
             }
         }
         swFirewallMain = fwSwitch
+        tvFwChip = UiKit.chip(this, "꺼짐", UiKit.INK_DIM, UiTheme.CHIP_BG)
+        val fwHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fwHeader.addView(fwSwitch, LinearLayout.LayoutParams(0, -2, 1f))
+        fwHeader.addView(tvFwChip)
         val fwStatus = UiKit.text(this, FirewallManager.summaryText(this), 11f, UiKit.INK_DIM)
         fwStatus.setPadding(0, UiKit.dp(this@MainActivity, 4f), 0, UiKit.dp(this@MainActivity, 8f))
         firewallStatusTv = fwStatus
@@ -516,7 +640,7 @@ class MainActivity : Activity() {
                 startActivityForResult(Intent(this@MainActivity, FirewallActivity::class.java), 103)
             }
         }
-        fwCard.addView(fwSwitch)
+        fwCard.addView(fwHeader)
         fwCard.addView(fwStatus)
         fwCard.addView(usageBtn, LinearLayout.LayoutParams(-1, UiKit.dp(this@MainActivity, 38f)).apply {
             bottomMargin = UiKit.dp(this@MainActivity, 6f)
@@ -742,6 +866,14 @@ class MainActivity : Activity() {
         ).show()
 
         try {
+            // 예약된 지연 시작·자동 찾기가 종료 직전에 다시 켜지 않게 무효화한다.
+            tempAutoCancel.set(true)
+            tempConnectSeq.cancel()
+            tempConnectPending = false
+            vpnStartGate.cancel()
+            pendingVpnStart = false
+            pendingTempServer = null
+            pendingTempSeq = 0
             OpenVpnController.disconnect(this)
             LocalHotspot.stop()
             stopService(Intent(this, ServerService::class.java))
@@ -794,19 +926,29 @@ class MainActivity : Activity() {
      * 1초마다 도는 실시간 표시: 업/다운 속도, 세션 유지 시간, 지연 등급.
      * 지연 측정 자체는 5초에 한 번, 별도 스레드에서(메인 스레드 블로킹 금지).
      */
+    /** 누적 바이트의 차이로 초당 속도를 칠한다. 첫 샘플은 기준값만 잡아 0 B/s 로 시작한다. */
+    private fun applyRateSample(tx: Long, rx: Long) {
+        if (lastTx == 0L && lastRx == 0L) {
+            lastTx = tx
+            lastRx = rx
+            tvDown.text = SpeedFormat.rate(0L)
+            tvUp.text = SpeedFormat.rate(0L)
+            return
+        }
+        val dTx = (tx - lastTx).coerceAtLeast(0L)
+        val dRx = (rx - lastRx).coerceAtLeast(0L)
+        tvDown.text = SpeedFormat.rate(dRx)
+        tvUp.text = SpeedFormat.rate(dTx)
+        lastTx = tx
+        lastRx = rx
+    }
+
     private fun updateLiveMetrics() {
         val vpnOn = BraveVPNService.running
         if (vpnOn) {
             val stats = BraveVPNService.getStatsSafe()
             if (stats != null && stats.size >= 4) {
-                val tx = stats[1]
-                val rx = stats[3]
-                val dTx = (tx - lastTx).coerceAtLeast(0L)
-                val dRx = (rx - lastRx).coerceAtLeast(0L)
-                tvDown.text = SpeedFormat.rate(dRx)
-                tvUp.text = SpeedFormat.rate(dTx)
-                lastTx = tx
-                lastRx = rx
+                applyRateSample(stats[1], stats[3])
             }
             val uptime = BraveVPNService.connectedMillis()
             val quality = SpeedFormat.qualityOf(LatencyMonitor.last.ms)
@@ -825,13 +967,8 @@ class MainActivity : Activity() {
         } else if (OpenVpnController.isConnected()) {
             val tx = OpenVpnController.totalOut
             val rx = OpenVpnController.totalIn
-            val dTx = (tx - lastTx).coerceAtLeast(0L)
-            val dRx = (rx - lastRx).coerceAtLeast(0L)
-            tvDown.text = SpeedFormat.rate(dRx)
-            tvUp.text = SpeedFormat.rate(dTx)
+            applyRateSample(tx, rx)
             tvPing.text = "—"
-            lastTx = tx
-            lastRx = rx
             val uptime = OpenVpnController.connectedMillis()
             tvSession.text = buildString {
                 append("임시 OpenVPN · ")
@@ -867,6 +1004,8 @@ class MainActivity : Activity() {
 
     /** 지금 실제로 쓰는 경로(내장 코어 / 핫스팟 서버)의 주소. 꺼져 있으면 null. */
     private fun latencyTarget(): Pair<String, Int>? {
+        // 임시 OpenVPN(ics-openvpn)이 연결 중이면 내장 코어 SOCKS 를 재는 건 실제 경로가 아니다.
+        if (!BraveVPNService.running && OpenVpnController.isActive()) return null
         val coreAlive = XrayService.isCoreAlive() || XrayService.starting
         if (BraveVPNService.running) {
             val mode = BraveVPNService.currentActiveMode
@@ -914,6 +1053,21 @@ class MainActivity : Activity() {
         }.apply { isDaemon = true }.start()
     }
 
+    /**
+     * 잠시 뒤 실행할 VPN 시작 작업을 예약한다. [연결 끊기]·다른 시작 요청이 오면
+     * 토큰이 무효화되어 뒤늦게 켜지는 일이 없다(v1.30).
+     */
+    private fun scheduleVpnStart(delayMs: Long, action: () -> Unit) {
+        val token = vpnStartGate.next()
+        pendingVpnStart = true
+        uiHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            if (!vpnStartGate.isCurrent(token)) return@postDelayed
+            pendingVpnStart = false
+            action()
+        }, delayMs)
+    }
+
     private fun toggleLocalGuard() {
         if (WireGuardService.running) {
             Toast.makeText(this, "WireGuard가 실행 중입니다. 먼저 끄세요.", Toast.LENGTH_SHORT).show()
@@ -926,11 +1080,11 @@ class MainActivity : Activity() {
             }
             updateStatus("모드 전환 중...", "이 폰 보호 VPN으로 전환하는 중", Color.parseColor("#F57C00"))
             stopClientSafely(silent = true)
-            uiHandler.postDelayed({
+            scheduleVpnStart(700) {
                 selectedMode = "local"
                 pendingNetwork = null
                 requestVpnPermissionAndStart("127.0.0.1")
-            }, 700)
+            }
             return
         }
         selectedMode = "local"
@@ -956,11 +1110,11 @@ class MainActivity : Activity() {
         if (BraveVPNService.running) {
             updateStatus("모드 전환 중...", "기존 연결을 안전하게 해제하는 중", Color.parseColor("#F57C00"))
             stopClientSafely(silent = true)
-            uiHandler.postDelayed({
+            scheduleVpnStart(700) {
                 selectedMode = mode
                 pendingNetwork = null
                 requestVpnPermissionAndStart(host)
-            }, 700)
+            }
             return
         }
 
@@ -1041,6 +1195,7 @@ class MainActivity : Activity() {
                 this,
                 onStoppedUi = {
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         qrView.visibility = View.GONE
                         if (ServerService.running) {
                             stopService(Intent(this, ServerService::class.java))
@@ -1121,9 +1276,7 @@ class MainActivity : Activity() {
             if (OpenVpnController.state == OpenVpnController.State.CONNECTED ||
                 OpenVpnController.state == OpenVpnController.State.CONNECTING) {
                 OpenVpnController.disconnect(this)
-                uiHandler.postDelayed({
-                    if (!isFinishing && !isDestroyed) reallyStartWg(confPath)
-                }, 700)
+                scheduleVpnStart(700) { reallyStartWg(confPath) }
                 return
             }
             if (XrayService.running || XrayService.starting) {
@@ -1184,6 +1337,9 @@ class MainActivity : Activity() {
         try {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)
+            // 해제하는 순간 예약된 지연 시작(모드 전환 등)도 무효화한다.
+            vpnStartGate.cancel()
+            pendingVpnStart = false
 
             stopService(Intent(this, BraveVPNService::class.java))
 
@@ -1216,6 +1372,8 @@ class MainActivity : Activity() {
 
     private fun requestVpnPermissionAndStart(host: String) {
         if (isConnecting) return
+        vpnStartGate.cancel()
+        pendingVpnStart = false
         isConnecting = true
 
         val label = if (selectedMode == "local") "이 폰 보호 VPN" else "${selectedMode.uppercase()} 모드"
@@ -1239,9 +1397,7 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             startActivityForResult(prep, 100)
         } else if (hadTempOpenVpn) {
-            uiHandler.postDelayed({
-                if (!isFinishing && !isDestroyed) startVpn(host)
-            }, 700)
+            scheduleVpnStart(700) { startVpn(host) }
         } else {
             startVpn(host)
         }
@@ -1298,19 +1454,100 @@ class MainActivity : Activity() {
 
     private fun updateStatus(title: String, desc: String, color: Int) {
         if (!this::tvState.isInitialized) return
-        val icon = when {
-            title.contains("연결됨") || title.contains("실행 중") -> "●"
-            title.contains("중") -> "◐"
-            title.contains("실패") || title.contains("오류") || title.contains("거부") || title.contains("초과") -> "✕"
-            else -> "○"
-        }
-        tvState.text = "$icon $title"
-        // 히어로 카드가 진한 남색~청록 그라데이션이라 빨간 글씨는 읽히지 않는다.
+        // v1.30: 앞의 기호(○/●/◐/✕) 대신 상태 점(heroDot)이 색·점멸로 같은 정보를 준다.
+        tvState.text = title
+        // 히어로 카드가 진한 그라디언트라 빨간 글씨는 읽히지 않는다 — 밝은 파스텔로 바꿔 준다.
         tvState.setTextColor(
             if (color == Color.RED || color == Color.parseColor("#C62828")) Color.parseColor("#FFD3D3")
             else Color.WHITE
         )
         tvStateSub.text = desc
+        if (this::heroCard.isInitialized) applyHeroTone(toneFromStatus(title, color))
+    }
+
+    /** 상태 문구·색 → 히어로 그라디언트 톤. */
+    private fun toneFromStatus(title: String, color: Int): HeroTone {
+        if (title.startsWith("대기")) return HeroTone.IDLE
+        return when {
+            title.contains("임시 OpenVPN") && title.contains("연결됨") -> HeroTone.TEMP_VPN
+            title.contains("실패") || title.contains("오류") || title.contains("거부") ||
+                title.contains("초과") || color == Color.RED || color == Color.parseColor("#C62828") -> HeroTone.ERROR
+            title.contains("중") || color == Color.parseColor("#F57C00") -> HeroTone.CONNECTING
+            title.contains("WireGuard") && title.contains("연결됨") -> HeroTone.WIREGUARD
+            title.contains("서버") && title.contains("실행 중") && !title.contains("클라이언트") && !title.contains("보호") && !title.contains("VPN") -> HeroTone.SERVER
+            title.contains("연결됨") || title.contains("실행 중") -> HeroTone.CONNECTED
+            else -> HeroTone.IDLE
+        }
+    }
+
+    /** v1.30: 실제 연결 상태로 히어로 톤·최근 이벤트 줄을 매 초 갱신한다. */
+    private fun updateHeroVisuals(
+        vpnOn: Boolean,
+        wgOn: Boolean,
+        srvOn: Boolean,
+        coreAlive: Boolean,
+        ovState: OpenVpnController.State,
+        ovOn: Boolean
+    ) {
+        if (!this::tvRecentEvent.isInitialized) return
+        val ovConnecting = ovState == OpenVpnController.State.CONNECTING || ovState == OpenVpnController.State.DISCONNECTING
+        val tone = when {
+            wgOn -> HeroTone.WIREGUARD
+            vpnOn -> HeroTone.CONNECTED
+            ovOn -> HeroTone.TEMP_VPN
+            ovConnecting || isConnecting || OpenVpnController.isConnecting() -> HeroTone.CONNECTING
+            srvOn -> HeroTone.SERVER
+            ovState == OpenVpnController.State.FAILED ||
+                (BraveVPNService.lastError.isNotEmpty() && !vpnOn && !wgOn && !srvOn && !ovOn) -> HeroTone.ERROR
+            else -> HeroTone.IDLE
+        }
+        applyHeroTone(tone)
+
+        val recent = RecentEventLogic.compose(
+            vpnError = BraveVPNService.lastError,
+            openVpnError = if (ovState == OpenVpnController.State.FAILED) OpenVpnController.lastError else "",
+            tempError = tempLastError,
+            vpnConnected = vpnOn,
+            tempConnected = ovOn,
+            wireGuardOn = wgOn,
+            serverOn = srvOn,
+            coreAlive = coreAlive
+        )
+        tvRecentEvent.text = recent.text
+        tvRecentEvent.setTextColor(
+            when (recent.kind) {
+                RecentKind.SUCCESS -> 0xFFD8F8E6.toInt()
+                RecentKind.FAILURE -> 0xFFFFD3D3.toInt()
+                RecentKind.NONE -> UiTheme.ON_GRADIENT_FAINT
+            }
+        )
+    }
+
+    /** 상태 톤에 맞춰 히어로 카드 그라디언트·점 색·점멸을 바꾼다. */
+    private fun applyHeroTone(tone: HeroTone) {
+        if (!this::heroCard.isInitialized || !this::heroDot.isInitialized) return
+        if (tone != heroTone) {
+            heroTone = tone
+            UiKit.paintGradient(heroCard, UiTheme.heroGradient(tone), 22f, 1f, 0x1FFFFFFF, elevated = true)
+            heroCard.elevation = UiKit.dp(this, 6f).toFloat()
+        }
+        heroDot.background = UiKit.oval(this, UiTheme.dotColor(tone))
+        val shouldPulse = UiTheme.tonePulses(tone)
+        if (shouldPulse) {
+            if (statePulse == null) {
+                statePulse = ObjectAnimator.ofFloat(heroDot, View.ALPHA, 1f, 0.25f).apply {
+                    duration = 650L
+                    repeatCount = ValueAnimator.INFINITE
+                    repeatMode = ValueAnimator.REVERSE
+                }
+            }
+            if (statePulse?.isRunning != true) {
+                statePulse?.start()
+            }
+        } else {
+            try { statePulse?.cancel() } catch (_: Throwable) {}
+            heroDot.alpha = 1f
+        }
     }
 
     // ── 자가 진단 / 복구 ────────────────────────────────────────────────
@@ -1462,10 +1699,20 @@ class MainActivity : Activity() {
             }
         } else if (requestCode == REQ_TEMP_OPENVPN) {
             val server = pendingTempServer
-            if (resultCode == Activity.RESULT_OK && server != null) {
-                startTempOpenVpnNow(server)
+            val seq = pendingTempSeq
+            pendingTempServer = null
+            pendingTempSeq = 0
+            if (resultCode == Activity.RESULT_OK && server != null && tempConnectSeq.isCurrent(seq)) {
+                tempConnectPending = true
+                startTempOpenVpnNow(server, seq)
+            } else if (resultCode == Activity.RESULT_OK) {
+                // 권한 창이 떠 있는 동안 [연결 끊기]로 취소된 경우 — 권한 거부로 오해하지 않게 한다.
+                tempConnectPending = false
+                updateStatus("대기 중", "임시 OpenVPN 연결이 취소되었습니다", UiKit.IDLE)
+                refresh()
+                syncTempOpenVpnCard()
             } else {
-                pendingTempServer = null
+                tempConnectPending = false
                 tempPermissionDenied = true
                 tempLastError = "VPN 권한 승인이 필요합니다"
                 updateStatus("권한 거부", "임시 OpenVPN VPN 권한 필요", Color.RED)
@@ -1475,8 +1722,10 @@ class MainActivity : Activity() {
         } else if (requestCode == 100) {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)
-            if (resultCode == Activity.RESULT_OK && pendingHost.isNotBlank()) {
-                startVpn(pendingHost)
+            val host = pendingHost
+            pendingHost = ""
+            if (resultCode == Activity.RESULT_OK && host.isNotBlank()) {
+                startVpn(host)
             } else if (resultCode == Activity.RESULT_OK) {
                 // 권한 창이 뜬 동안 상단 [연결 끊기]로 취소된 경우
                 updateStatus("대기 중", "연결이 취소되었습니다", UiKit.IDLE)
@@ -1496,20 +1745,20 @@ class MainActivity : Activity() {
             val mode = BraveVPNService.currentActiveMode.ifEmpty { "udp" }
             val host = if (mode == "local") "127.0.0.1" else hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
             stopClientSafely(silent = true)
-            uiHandler.postDelayed({
+            scheduleVpnStart(800) {
                 if (host.isNotEmpty()) {
                     selectedMode = mode
                     pendingNetwork = null
                     requestVpnPermissionAndStart(host)
                 }
-            }, 800)
+            }
         } else if (WireGuardService.running && FirewallManager.isApplyToWireGuard(this)) {
             Toast.makeText(this, "방화벽 변경 → WireGuard 재적용 중...", Toast.LENGTH_SHORT).show()
             stopWireGuard()
-            uiHandler.postDelayed({
+            scheduleVpnStart(900) {
                 val f = java.io.File(filesDir, "wg.conf")
                 if (f.exists()) reallyStartWg(f.absolutePath)
-            }, 900)
+            }
         }
     }
 
@@ -1558,7 +1807,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-        }.start()
+        }.apply { isDaemon = true }.start()
     }
 
     private fun syncStatusSummary() {
@@ -1612,6 +1861,9 @@ class MainActivity : Activity() {
         val ovOn = ovState == OpenVpnController.State.CONNECTED
         val ovActive = OpenVpnController.isActive()
 
+        // v1.30: 상태 배너 그라디언트·인디케이터 점·최근 성공/실패 한 줄
+        updateHeroVisuals(vpnOn, wgOn, srvOn, coreAlive, ovState, ovOn)
+
         // 상단 우측 [연결 끊기] 버튼: 살아 있는 연결이 하나라도 있으면 빨간색 강조 + 활성.
         val headerState = ConnectionStopPolicy.headerState(
             ConnectionFlags(
@@ -1620,14 +1872,25 @@ class MainActivity : Activity() {
                 hotspotServer = srvOn,
                 embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || coreAlive,
                 tempOpenVpn = ovActive,
-                connecting = isConnecting || OpenVpnController.isConnecting()
+                connecting = isConnecting || OpenVpnController.isConnecting() ||
+                    tempConnectPending || pendingVpnStart || tempAutoRunning.get()
             )
         )
         btnHeaderDisconnect.text = headerState.label
         btnHeaderDisconnect.isEnabled = headerState.enabled
         btnHeaderDisconnect.alpha = 1f
-        UiKit.paint(btnHeaderDisconnect, if (headerState.highlighted) UiKit.FAIL else 0xFFE3EAF2.toInt(), 12f)
-        btnHeaderDisconnect.setTextColor(if (headerState.highlighted) Color.WHITE else UiKit.INK_FAINT)
+        if (headerState.highlighted) {
+            UiKit.paintGradient(btnHeaderDisconnect, intArrayOf(0xFFD32F2F.toInt(), 0xFF9B1C1C.toInt()), 13f)
+            btnHeaderDisconnect.setTextColor(Color.WHITE)
+            btnHeaderDisconnect.elevation = UiKit.dp(this, 2f).toFloat()
+        } else {
+            UiKit.paintGradient(
+                btnHeaderDisconnect,
+                intArrayOf(0x26FFFFFF, 0x26FFFFFF), 13f, 1f, 0x40FFFFFF
+            )
+            btnHeaderDisconnect.setTextColor(0xB3FFFFFF.toInt())
+            btnHeaderDisconnect.elevation = 0f
+        }
 
         if (srvOn) {
             btnServer.text = "핫스팟 서버 중지 (실행 중)"
@@ -1660,16 +1923,16 @@ class MainActivity : Activity() {
 
         if (wgOn) {
             btnLocalGuard.text = "WireGuard 실행 중 — 먼저 끄세요"
-            UiKit.paint(btnLocalGuard, 0xFF9AA6B2.toInt())
+            UiKit.paint(btnLocalGuard, 0xFF9AA6B2.toInt(), 18f)
         } else if (vpnOn && activeMode == "local") {
             btnLocalGuard.text = "이 폰 보호 VPN 끄기"
-            UiKit.paint(btnLocalGuard, 0xFF8C2F2F.toInt())
+            UiKit.paintGradient(btnLocalGuard, intArrayOf(0xFF8C2F2F.toInt(), 0xFF6E1F1F.toInt()), 18f)
         } else if (vpnOn) {
             btnLocalGuard.text = "이 폰 보호로 전환"
-            UiKit.paint(btnLocalGuard, 0xFF3A4A5A.toInt())
+            UiKit.paintGradient(btnLocalGuard, intArrayOf(0xFF3A4A5A.toInt(), 0xFF2B3947.toInt()), 18f)
         } else {
             btnLocalGuard.text = "이 폰 보호 VPN 켜기"
-            UiKit.paint(btnLocalGuard, UiKit.ACCENT_DARK)
+            UiKit.paintGradient(btnLocalGuard, intArrayOf(UiTheme.ACCENT_DARK, UiTheme.ACCENT), 18f)
         }
 
         if (vpnOn && activeMode == "tcp") {
@@ -1721,9 +1984,18 @@ class MainActivity : Activity() {
     }
 
     private fun syncFirewallCard() {
+        val fwOn = FirewallManager.isEnabled(this)
         suppressFwSwitch = true
-        swFirewallMain?.isChecked = FirewallManager.isEnabled(this)
+        swFirewallMain?.isChecked = fwOn
         suppressFwSwitch = false
+        tvFwChip?.let { chip ->
+            UiKit.repaintChip(
+                chip,
+                if (fwOn) "켜짐" else "꺼짐",
+                if (fwOn) UiTheme.OK_BG else UiTheme.CHIP_BG,
+                if (fwOn) UiTheme.OK_FG else UiTheme.INK_DIM
+            )
+        }
         firewallStatusTv?.text = FirewallManager.summaryText(this)
         val needUsage = FirewallManager.getMode(this) == FirewallManager.Mode.FOREGROUND_ONLY &&
             !ForegroundAppTracker.hasUsageAccess(this)
@@ -1744,36 +2016,43 @@ class MainActivity : Activity() {
 
         val btn = btnXrayToggle
         val alive = XrayService.isCoreAlive()
+        val offGrad = intArrayOf(UiTheme.ACCENT_DARK, UiTheme.ACCENT)
+        val failGrad = intArrayOf(0xFFB3261E.toInt(), 0xFF7F1410.toInt())
         when {
             XrayService.starting || XrayService.transitioning -> {
                 xrayStatusTv?.text = "◐ 내장 코어 시작/전환 중 (${XrayService.activeProfileName})…"
                 xrayStatusTv?.setTextColor(UiKit.WARN)
                 btn?.text = "내장 우회 시작 중…"
-                btn?.let { UiKit.paint(it, UiKit.WARN) }
+                btn?.let { UiKit.paintGradient(it, intArrayOf(0xFF8F5200.toInt(), 0xFFB26A00.toInt()), 16f) }
+                tvXrayChip?.let { UiKit.repaintChip(it, "시작 중", UiTheme.WARN_BG, UiTheme.WARN_FG) }
             }
             alive -> {
                 xrayStatusTv?.text = "● 내장 우회 실행 중 (127.0.0.1:${XrayService.socksPort})"
                 xrayStatusTv?.setTextColor(UiKit.OK)
                 btn?.text = "내장 우회 끄기 (실행 중)"
-                btn?.let { UiKit.paint(it, UiKit.FAIL) }
+                btn?.let { UiKit.paintGradient(it, failGrad, 16f) }
+                tvXrayChip?.let { UiKit.repaintChip(it, "실행 중", UiTheme.OK_BG, UiTheme.OK_FG) }
             }
             XrayService.running -> {
                 xrayStatusTv?.text = "✕ 코어 응답 없음 — [내장 우회 끄기] 후 다시 켜거나 [진단]을 실행하세요"
                 xrayStatusTv?.setTextColor(UiKit.FAIL)
                 btn?.text = "내장 우회 끄기 (정리 필요)"
-                btn?.let { UiKit.paint(it, UiKit.FAIL) }
+                btn?.let { UiKit.paintGradient(it, failGrad, 16f) }
+                tvXrayChip?.let { UiKit.repaintChip(it, "응답 없음", UiTheme.FAIL_BG, UiTheme.FAIL_FG) }
             }
             XrayService.lastError.isNotEmpty() -> {
                 xrayStatusTv?.text = "✕ 오류: ${XrayService.lastError}"
                 xrayStatusTv?.setTextColor(UiKit.FAIL)
                 btn?.text = "내장 우회 켜기 (VLESS · Hysteria2)"
-                btn?.let { UiKit.paint(it, UiKit.ACCENT_DARK) }
+                btn?.let { UiKit.paintGradient(it, offGrad, 16f) }
+                tvXrayChip?.let { UiKit.repaintChip(it, "오류", UiTheme.FAIL_BG, UiTheme.FAIL_FG) }
             }
             else -> {
                 xrayStatusTv?.text = "○ 꺼짐 · 링크만 넣어 두면 한 번에 켤 수 있어요"
                 xrayStatusTv?.setTextColor(UiKit.INK_DIM)
                 btn?.text = "내장 우회 켜기 (VLESS · Hysteria2)"
-                btn?.let { UiKit.paint(it, UiKit.ACCENT_DARK) }
+                btn?.let { UiKit.paintGradient(it, offGrad, 16f) }
+                tvXrayChip?.let { UiKit.repaintChip(it, "꺼짐", UiTheme.CHIP_BG, UiTheme.INK_DIM) }
             }
         }
 
@@ -1794,6 +2073,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         OpenVpnController.removeStateListener(openVpnListener)
+        try { statePulse?.cancel() } catch (_: Throwable) {}
+        statePulse = null
         super.onDestroy()
         uiHandler.removeCallbacksAndMessages(null)
     }
@@ -1826,13 +2107,13 @@ class MainActivity : Activity() {
                 startService(intent)
             }
             if (alsoStartLocalVpn && !BraveVPNService.running) {
-                uiHandler.postDelayed({
-                    if (!isFinishing && !isDestroyed && !BraveVPNService.running && !WireGuardService.running) {
+                scheduleVpnStart(450) {
+                    if (!BraveVPNService.running && !WireGuardService.running) {
                         selectedMode = "local"
                         pendingNetwork = null
                         requestVpnPermissionAndStart("127.0.0.1")
                     }
-                }, 450)
+                }
             }
             uiHandler.postDelayed({ refresh() }, 500)
         } catch (t: Throwable) {
@@ -1989,7 +2270,16 @@ class MainActivity : Activity() {
     private fun buildEmbeddedXrayCard(): LinearLayout {
         val card = UiKit.card(this, fill = UiKit.SURFACE)
 
-        val title = UiKit.text(this, "내장 우회 · VLESS / Hysteria2", 14f, UiKit.INK, bold = true)
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(
+            UiKit.text(this, "내장 우회 · VLESS / Hysteria2", 14f, UiKit.INK, bold = true),
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        tvXrayChip = UiKit.chip(this, "꺼짐", UiKit.INK_DIM, UiTheme.CHIP_BG)
+        titleRow.addView(tvXrayChip)
         val statusTv = UiKit.text(this, "", 12f, UiKit.INK_DIM, bold = true).apply {
             setPadding(0, UiKit.dp(this@MainActivity, 6f), 0, UiKit.dp(this@MainActivity, 2f))
             maxLines = 3
@@ -2026,7 +2316,9 @@ class MainActivity : Activity() {
             isAllCaps = false
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setBackground(UiKit.rounded(this@MainActivity, 14f, UiKit.ACCENT_DARK))
+            stateListAnimator = null
+            elevation = UiKit.dp(this@MainActivity, 2.5f).toFloat()
+            setBackground(UiKit.withRipple(this@MainActivity, UiKit.gradient(this@MainActivity, intArrayOf(UiTheme.ACCENT_DARK, UiTheme.ACCENT), 16f)))
             minHeight = 0
             minimumHeight = 0
             setOnClickListener {
@@ -2040,8 +2332,10 @@ class MainActivity : Activity() {
         btnXrayToggle = toggleBtn
 
         val oneTapRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnChinaAll = UiKit.button(
-            this, "중국 전체 켜기", 0xFFB71C1C.toInt(), heightDp = 46f, sizeSp = 12f
+        val btnChinaAll = UiKit.gradientButton(
+            this, "중국 전체 켜기",
+            intArrayOf(0xFFB71C1C.toInt(), 0xFF7F1010.toInt()),
+            heightDp = 46f, sizeSp = 12f, elevationDp = 2.5f
         ).apply { setOnClickListener { startEmbeddedXrayService(alsoStartLocalVpn = true) } }
         val btnKoreaNormal = UiKit.button(
             this, "한국 일반 (모두 끄기)", 0xFFE7EDF4.toInt(), UiKit.INK_DIM, heightDp = 46f, sizeSp = 12f
@@ -2053,7 +2347,7 @@ class MainActivity : Activity() {
             leftMargin = UiKit.dp(this@MainActivity, 4f)
         })
 
-        card.addView(title)
+        card.addView(titleRow)
         card.addView(statusTv)
         card.addView(guardTv)
         card.addView(profileTv, LinearLayout.LayoutParams(-1, -2))
@@ -2078,26 +2372,43 @@ class MainActivity : Activity() {
         hotspotServer = ServerService.running,
         embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || XrayService.isCoreAlive(),
         tempOpenVpn = OpenVpnController.isActive(),
-        connecting = isConnecting || OpenVpnController.isConnecting()
+        connecting = isConnecting || OpenVpnController.isConnecting() ||
+            tempConnectPending || pendingVpnStart || tempAutoRunning.get()
     )
 
     /**
      * 상단 우측 [연결 끊기]: 살아 있는 모든 연결(임시 OpenVPN · 이 폰 보호 VPN · WireGuard ·
      * 내장 우회 Xray · 핫스팟 ServerService)을 정해진 순서로 안전하게 종료한다.
+     * v1.30: 아직 시작 단계(예약된 지연 시작·자동 찾기·권한 대기)인 작업도 함께 취소한다.
      */
     private fun disconnectAllConnections() {
-        val plan = ConnectionStopPolicy.plan(currentConnectionFlags())
+        val flags = currentConnectionFlags()
+        val plan = ConnectionStopPolicy.plan(flags)
+        val pendingOnly = !plan.needed && flags.connecting
+        // 예약된 시작·임시 OpenVPN 자동 찾기·지연 연결을 먼저 모두 무효화한다.
+        tempAutoCancel.set(true)
+        tempConnectSeq.cancel()
+        pendingTempSeq = 0
+        pendingTempServer = null
+        tempConnectPending = false
+        vpnStartGate.cancel()
+        pendingVpnStart = false
+        tempProgressText = ""
         if (!plan.needed) {
-            Toast.makeText(this, "끊을 연결이 없습니다.", Toast.LENGTH_SHORT).show()
+            if (pendingOnly) {
+                updateStatus("대기 중", "예약된 연결을 취소했습니다", UiKit.IDLE)
+                Toast.makeText(this, "예약된 연결을 취소했습니다.", Toast.LENGTH_SHORT).show()
+                refresh()
+                syncTempOpenVpnCard()
+            } else {
+                Toast.makeText(this, "끊을 연결이 없습니다.", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         isConnecting = false
         pendingHost = ""
-        pendingTempServer = null
         pendingNetwork = null
         uiHandler.removeCallbacks(timeoutRunnable)
-        tempProgressText = ""
-        tempAutoCancel.set(true)
 
         if (plan.cancelPendingConnect) {
             try { stopService(Intent(this, BraveVPNService::class.java)) } catch (_: Throwable) {}
@@ -2232,7 +2543,23 @@ class MainActivity : Activity() {
                 "최신 공개 OpenVPN 목록에서 최대 150개를 뽑아(같은 /16 대역·한 나라가 독점하지 않게 다양하게, 한국 서버 제외 토글이 켜져 있으면 KR 서버 제외, 미국 우선 토글이 켜져 있으면 상위 후보 추출 때 US 서버를 먼저 포함) 연결·속도를 병렬로 검증하고, " +
                 "검증 결과는 속도 빠른 순(빠름 → 보통 → 느림, 같은 등급 안에서는 지연이 짧고 회선 속도가 빠른 순)으로 정렬해 확인 주소가 실제로 열리는 서버가 나올 때까지 자동으로 다음 후보(최대 25개)를 시도합니다.",
             11f, UiKit.INK_DIM
-        ).apply { setPadding(0, UiKit.dp(this@MainActivity, 6f), 0, UiKit.dp(this@MainActivity, 8f)) }
+        ).apply { setPadding(0, UiKit.dp(this@MainActivity, 6f), 0, UiKit.dp(this@MainActivity, 4f)) }
+
+        // v1.30: 상태 칩 + 등급별 후보 개수 한눈에 보기
+        val tempChipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, UiKit.dp(this@MainActivity, 4f), 0, UiKit.dp(this@MainActivity, 8f))
+        }
+        tvTempChip = UiKit.chip(this, "꺼짐", UiKit.INK_DIM, UiTheme.CHIP_BG)
+        tvTempGradeCounts = UiKit.text(this, "", 11f, UiKit.INK_DIM, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tempChipRow.addView(tvTempChip)
+        tempChipRow.addView(tvTempGradeCounts, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            leftMargin = UiKit.dp(this@MainActivity, 8f)
+        })
 
         // v1.26: 연결 뒤 정말 열리는지 확인할 주소 (기본값 https://kr49.topgirl.co, 수정·저장 가능)
         val urlLabel = UiKit.text(
@@ -2284,7 +2611,7 @@ class MainActivity : Activity() {
         }
         val excludeKrBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackground(UiKit.rounded(this@MainActivity, 10f, 0xFFFAF7FF.toInt()))
+            setBackground(UiKit.rounded(this@MainActivity, 12f, 0xFFFAF8FF.toInt(), 1f, 0xFFE6DEF6.toInt()))
             setPadding(
                 UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 6f),
                 UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 6f)
@@ -2315,7 +2642,7 @@ class MainActivity : Activity() {
         }
         val preferUsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackground(UiKit.rounded(this@MainActivity, 10f, 0xFFFAF7FF.toInt()))
+            setBackground(UiKit.rounded(this@MainActivity, 12f, 0xFFFAF8FF.toInt(), 1f, 0xFFE6DEF6.toInt()))
             setPadding(
                 UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 6f),
                 UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 6f)
@@ -2325,16 +2652,17 @@ class MainActivity : Activity() {
         preferUsBox.addView(preferUsDesc)
 
         val statusTv = UiKit.text(this, "○ 꺼짐 · 필요할 때만 한 번 누르세요", 12f, UiKit.INK_DIM, bold = true).apply {
-            setBackground(UiKit.rounded(this@MainActivity, 10f, 0xFFFAF7FF.toInt()))
-            setPadding(UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 8f),
-                UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 8f))
+            setBackground(UiKit.rounded(this@MainActivity, 12f, UiTheme.SURFACE_SOFT, 1f, UiKit.BORDER))
+            setPadding(UiKit.dp(this@MainActivity, 12f), UiKit.dp(this@MainActivity, 10f),
+                UiKit.dp(this@MainActivity, 12f), UiKit.dp(this@MainActivity, 10f))
             maxLines = 6
         }
         tvTempVpnStatus = statusTv
 
-        val autoBtn = UiKit.button(
+        val autoBtn = UiKit.gradientButton(
             this, "열리는 서버 자동 찾기 (최대 150개)",
-            0xFF4A148C.toInt(), heightDp = 46f, sizeSp = 13f
+            intArrayOf(0xFF4A148C.toInt(), 0xFF7B1FA2.toInt()),
+            heightDp = 48f, sizeSp = 13f, elevationDp = 3f
         ).apply { setOnClickListener { startTempVpnAuto() } }
         btnTempVpnAuto = autoBtn
 
@@ -2369,6 +2697,7 @@ class MainActivity : Activity() {
 
         card.addView(titleRow)
         card.addView(desc)
+        card.addView(tempChipRow, LinearLayout.LayoutParams(-1, -2))
         card.addView(urlLabel)
         card.addView(urlEt, LinearLayout.LayoutParams(-1, -2))
         card.addView(excludeKrBox, LinearLayout.LayoutParams(-1, -2).apply {
@@ -2435,9 +2764,10 @@ class MainActivity : Activity() {
         val autoBtn = btnTempVpnAuto ?: return
         val st = OpenVpnController.state
         val busy = tempAutoRunning.get()
+        val pending = tempConnectPending && !busy
         val hasUrl = currentTempCheckUrl().isNotEmpty()
 
-        autoBtn.isEnabled = !busy && st != OpenVpnController.State.CONNECTING && st != OpenVpnController.State.DISCONNECTING
+        autoBtn.isEnabled = !busy && !pending && st != OpenVpnController.State.CONNECTING && st != OpenVpnController.State.DISCONNECTING
         autoBtn.alpha = if (autoBtn.isEnabled) 1f else 0.55f
         swTempExcludeKr?.let {
             it.isEnabled = !busy
@@ -2502,7 +2832,10 @@ class MainActivity : Activity() {
                 color = UiKit.FAIL
             }
             else -> {
-                if (tempLastError.isNotEmpty()) {
+                if (tempConnectPending) {
+                    text = "◐ 임시 OpenVPN 연결 준비 중…"
+                    color = UiKit.WARN
+                } else if (tempLastError.isNotEmpty()) {
                     text = "✕ $tempLastError"
                     color = UiKit.FAIL
                 } else if (tempCandidates.isNotEmpty()) {
@@ -2521,24 +2854,66 @@ class MainActivity : Activity() {
             }
         }
         statusTv.text = text
-        statusTv.setTextColor(color)
+        // v1.30: 상태 패널을 상태 색에 맞는 부드러운 배경 + 보더로 칠한다(대비 좋은 진한 글자색).
+        when (color) {
+            UiKit.FAIL -> {
+                statusTv.setBackground(UiKit.rounded(this, 12f, UiTheme.FAIL_BG, 1f, 0xFFF2B8B8.toInt()))
+                statusTv.setTextColor(UiTheme.FAIL_FG)
+            }
+            UiKit.WARN -> {
+                statusTv.setBackground(UiKit.rounded(this, 12f, UiTheme.WARN_BG, 1f, 0xFFF0D3A6.toInt()))
+                statusTv.setTextColor(UiTheme.WARN_FG)
+            }
+            UiKit.OK -> {
+                statusTv.setBackground(UiKit.rounded(this, 12f, UiTheme.OK_BG, 1f, 0xFFB4DFCB.toInt()))
+                statusTv.setTextColor(UiTheme.OK_FG)
+            }
+            else -> {
+                statusTv.setBackground(UiKit.rounded(this, 12f, UiTheme.SURFACE_SOFT, 1f, UiKit.BORDER))
+                statusTv.setTextColor(UiTheme.INK_DIM)
+            }
+        }
+
+        // v1.30: 상태 칩 + 등급별 후보 개수
+        val excludeKrNow = loadTempExcludeKr()
+        val filteredCands = preferredCandidates().filterNot { excludeKrNow && VpnGateSelector.isKorean(it.server) }
+        tvTempGradeCounts?.text = if (filteredCands.isEmpty()) "" else TempCandidateFilter.summary(filteredCands)
+        tvTempChip?.let { chip ->
+            val (label, bg, fg) = when {
+                busy -> Triple("찾는 중", UiTheme.WARN_BG, UiTheme.WARN_FG)
+                st == OpenVpnController.State.CONNECTED -> Triple("연결됨", UiTheme.OK_BG, UiTheme.OK_FG)
+                st == OpenVpnController.State.CONNECTING -> Triple("연결 중", UiTheme.WARN_BG, UiTheme.WARN_FG)
+                st == OpenVpnController.State.DISCONNECTING -> Triple("끄는 중", UiTheme.WARN_BG, UiTheme.WARN_FG)
+                st == OpenVpnController.State.FAILED || tempLastError.isNotEmpty() ->
+                    Triple("실패", UiTheme.FAIL_BG, UiTheme.FAIL_FG)
+                tempConnectPending -> Triple("연결 준비", UiTheme.WARN_BG, UiTheme.WARN_FG)
+                filteredCands.isNotEmpty() ->
+                    Triple("후보 ${filteredCands.size}개", UiTheme.VIOLET_BG, UiTheme.VIOLET_FG)
+                else -> Triple("꺼짐", UiTheme.CHIP_BG, UiTheme.INK_DIM)
+            }
+            UiKit.repaintChip(chip, label, bg, fg)
+        }
 
         btnTempVpnList?.let {
-            it.isEnabled = tempCandidates.isNotEmpty() && !busy
+            it.isEnabled = tempCandidates.isNotEmpty() && !busy && !pending
             it.alpha = if (it.isEnabled) 1f else 0.45f
         }
         btnTempVpnNext?.let {
             val hasNext = tempCandidates.isNotEmpty() && pickNextTempCandidate() != null
-            it.isEnabled = !busy && hasNext &&
+            it.isEnabled = !busy && !pending && hasNext &&
                 st != OpenVpnController.State.CONNECTING && st != OpenVpnController.State.DISCONNECTING
             it.alpha = if (it.isEnabled) 1f else 0.45f
             it.text = if (st == OpenVpnController.State.CONNECTED && tempCheckBlocked) "다음 서버 시도 (차단됨 → 다른 대역)" else "다음 서버 시도"
         }
         btnTempVpnStop?.let {
-            it.isEnabled = busy || st == OpenVpnController.State.CONNECTED ||
+            it.isEnabled = busy || pending || st == OpenVpnController.State.CONNECTED ||
                 st == OpenVpnController.State.CONNECTING || st == OpenVpnController.State.DISCONNECTING
             it.alpha = if (it.isEnabled) 1f else 0.45f
-            it.text = if (busy) "자동 찾기 중단" else "임시 OpenVPN 끄기"
+            it.text = when {
+                busy -> "자동 찾기 중단"
+                pending -> "연결 취소"
+                else -> "임시 OpenVPN 끄기"
+            }
         }
     }
 
@@ -2593,6 +2968,9 @@ class MainActivity : Activity() {
      */
     private fun startTempVpnAuto() {
         if (!tempAutoRunning.compareAndSet(false, true)) return
+        // v1.30: 이전에 예약되어 남아 있을 수 있는 지연 연결 작업을 무효화한다.
+        tempConnectSeq.cancel()
+        pendingTempSeq = 0
         tempAutoCancel.set(false)
         tempPermissionDenied = false
         tempLastError = ""
@@ -2793,14 +3171,20 @@ class MainActivity : Activity() {
      */
     private fun connectTempServerAndWait(server: VpnGateServer, timeoutMs: Long): TempConnectOutcome {
         val latch = java.util.concurrent.CountDownLatch(1)
+        val posted = java.util.concurrent.atomic.AtomicBoolean(false)
         runOnUiThread {
             try {
-                if (!isFinishing && !isDestroyed) requestTempOpenVpnConnect(server)
+                if (!isFinishing && !isDestroyed) {
+                    posted.set(true)
+                    requestTempOpenVpnConnect(server)
+                }
             } finally {
                 latch.countDown()
             }
         }
         latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        // 화면이 이미 닫혀 요청이 전달되지 않았으면 18초를 기다리지 말고 바로 취소한다.
+        if (!posted.get()) return TempConnectOutcome.CANCELLED
         val startedAt = System.currentTimeMillis()
         var deadline = startedAt + timeoutMs
         while (true) {
@@ -2932,7 +3316,11 @@ class MainActivity : Activity() {
         }
         uiHandler.removeCallbacks(timeoutRunnable)
         isConnecting = false
+        // v1.30: 새 요청마다 토큰을 발급한다. 끊기 직후 예약된 지연 연결이 뒤늦게 실행되지 않게 한다.
+        val seq = tempConnectSeq.next()
+        pendingTempSeq = seq
         pendingTempServer = server
+        tempConnectPending = true
         tempCurrentServerIp = server.ip
 
         val prep = VpnService.prepare(this)
@@ -2941,17 +3329,21 @@ class MainActivity : Activity() {
                 @Suppress("DEPRECATION")
                 startActivityForResult(prep, REQ_TEMP_OPENVPN)
             } catch (t: Throwable) {
+                tempConnectSeq.cancel()
                 pendingTempServer = null
+                pendingTempSeq = 0
+                tempConnectPending = false
                 tempLastError = "VPN 권한 요청 실패: ${t.message}"
                 refresh()
                 syncTempOpenVpnCard()
             }
         } else {
-            startTempOpenVpnNow(server)
+            startTempOpenVpnNow(server, seq)
         }
     }
 
-    private fun startTempOpenVpnNow(server: VpnGateServer) {
+    private fun startTempOpenVpnNow(server: VpnGateServer, seq: Int = tempConnectSeq.current()) {
+        if (!tempConnectSeq.isCurrent(seq)) return
         pendingTempServer = null
         // v1.29: 연결 중 상태에도 후보의 지연·등급을 함께 보여준다.
         val probe = tempCandidates.firstOrNull { it.server.ip == server.ip }
@@ -2961,20 +3353,26 @@ class MainActivity : Activity() {
         updateStatus("임시 OpenVPN 연결 중...", detail, Color.parseColor("#F57C00"))
         uiHandler.postDelayed({
             if (isFinishing || isDestroyed) return@postDelayed
+            if (!tempConnectSeq.isCurrent(seq)) return@postDelayed
             if (BraveVPNService.running || WireGuardService.running) {
                 stopClientSafely(silent = true)
                 stopWireGuardInternal(silent = true)
                 uiHandler.postDelayed({
-                    if (!isFinishing && !isDestroyed) reallyConnectTempOpenVpn(server)
+                    if (!isFinishing && !isDestroyed && tempConnectSeq.isCurrent(seq)) {
+                        reallyConnectTempOpenVpn(server, seq)
+                    }
                 }, 600)
             } else {
-                reallyConnectTempOpenVpn(server)
+                reallyConnectTempOpenVpn(server, seq)
             }
         }, 550)
     }
 
-    private fun reallyConnectTempOpenVpn(server: VpnGateServer) {
+    private fun reallyConnectTempOpenVpn(server: VpnGateServer, seq: Int = tempConnectSeq.current()) {
         if (isFinishing || isDestroyed) return
+        // 그 사이 [연결 끊기]·중지·새 요청이 들어왔으면 이 예약 연결은 버린다.
+        if (!tempConnectSeq.isCurrent(seq)) return
+        tempConnectPending = false
         tempCurrentServerIp = server.ip
         val ok = OpenVpnController.connect(this, server)
         if (!ok) {
@@ -2985,41 +3383,184 @@ class MainActivity : Activity() {
         syncTempOpenVpnCard()
     }
 
+    /**
+     * v1.30: 후보 목록을 카드형 목록 + 등급 필터 칩으로 보여준다.
+     * - 150개까지 전부 볼 수 있고(예전엔 20개만 표시), 빠름/보통/느림/핸드셰이크로 걸러 볼 수 있다.
+     * - 각 행을 탭하면 바로 그 서버로 연결(원탭 재연결), 지금 연결된 서버는 '지금 연결' 배지가 붙는다.
+     */
     private fun showTempCandidatesDialog() {
         val excludeKr = loadTempExcludeKr()
         val preferUs = loadTempPreferUs()
-        val list = preferredCandidates().filterNot { excludeKr && VpnGateSelector.isKorean(it.server) }
-        if (list.isEmpty()) {
+        val base = preferredCandidates().filterNot { excludeKr && VpnGateSelector.isKorean(it.server) }
+        if (base.isEmpty()) {
             Toast.makeText(this, "먼저 [열리는 서버 자동 찾기]를 눌러 주세요.", Toast.LENGTH_SHORT).show()
             return
         }
-        val shown = list.take(20)
-        val labels = shown.mapIndexed { idx, p ->
-            val port = p.server.ovpn.primaryRemote?.port ?: 0
-            val hs = if (p.handshakeOk) "핸드셰이크 확인" else "연결 확인"
-            // v1.29: 각 행에 속도 등급을 표시 — 예: "US · UDP · 45ms · 빠름 · 120 Mbps"
-            "${idx + 1}. ${tempCountryLabel(p)} ${p.server.ip}:$port (/${VpnGateSelector.prefix16(p.server.ip)})\n   " +
-                "${tempProbeDetail(p)} · $hs"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("연결 가능한 빠른 서버 (${list.size}개 · 속도 빠른 순" + (if (excludeKr) " · 한국 제외" else "") + (if (preferUs) " · 미국 우선 추출" else "") + ")")
-            .setItems(labels) { _, idx ->
-                val chosen = shown.getOrNull(idx) ?: return@setItems
-                tempCheckBadge = ""
-                tempCheckBlocked = false
-                requestTempOpenVpnConnect(chosen.server)
+        val density = resources.displayMetrics.density
+        fun d(v: Int) = (v * density).toInt()
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(2), d(16), 0)
+        }
+        val subtitle = UiKit.text(
+            this,
+            "총 ${base.size}개 · 속도 빠른 순" +
+                (if (excludeKr) " · 한국 제외" else "") +
+                (if (preferUs) " · 미국 우선(추출)" else ""),
+            11f, UiKit.INK_DIM, bold = true
+        )
+        content.addView(subtitle)
+
+        var shown: List<ServerProbe> = TempCandidateFilter.apply(base, tempDialogFilter)
+        var adapterRef: BaseAdapter? = null
+
+        val filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(0, d(8), 0, d(2))
+        }
+        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        filterScroll.addView(filterRow, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        content.addView(filterScroll)
+
+        val filterButtons = LinkedHashMap<TempGradeFilter, TextView>()
+        fun styleFilterButtons(selected: TempGradeFilter) {
+            for ((f, b) in filterButtons) {
+                val active = f == selected
+                b.setTextColor(if (active) Color.WHITE else UiTheme.CHIP_FG)
+                b.setBackground(UiKit.rounded(this, 999f, if (active) UiKit.ACCENT_DARK else UiTheme.CHIP_BG))
             }
+        }
+        for (f in TempGradeFilter.values()) {
+            val count = TempCandidateFilter.filterCount(base, f)
+            val b = TextView(this).apply {
+                text = "${f.label} $count"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setPadding(d(11), d(7), d(11), d(7))
+                setOnClickListener {
+                    tempDialogFilter = f
+                    shown = TempCandidateFilter.apply(base, f)
+                    styleFilterButtons(f)
+                    adapterRef?.notifyDataSetChanged()
+                    if (shown.isEmpty()) {
+                        Toast.makeText(this@MainActivity, "이 조건에 맞는 후보가 없습니다.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            filterButtons[f] = b
+            filterRow.addView(b, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(6) })
+        }
+        styleFilterButtons(tempDialogFilter)
+
+        val listView = ListView(this).apply {
+            divider = null
+            dividerHeight = d(6)
+            clipToPadding = false
+            setPadding(0, d(6), 0, d(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                minOf(d(360), (resources.displayMetrics.heightPixels * 0.42f).toInt()).coerceAtLeast(d(180))
+            )
+        }
+        content.addView(listView)
+
+        fun buildRow(position: Int, p: ServerProbe): View {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackground(UiKit.withRipple(this@MainActivity, UiKit.rounded(this@MainActivity, 14f, UiKit.SURFACE, 1f, UiKit.BORDER), onLight = true))
+                setPadding(d(12), d(10), d(12), d(10))
+            }
+            row.addView(UiKit.text(this, "${position + 1}", 13f, UiKit.INK_FAINT, bold = true).apply {
+                gravity = Gravity.CENTER
+            }, LinearLayout.LayoutParams(d(26), -2))
+
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topRow.addView(UiKit.chip(this, tempCountryLabel(p), UiTheme.CHIP_FG, UiTheme.CHIP_BG))
+            topRow.addView(UiKit.gradeChip(this, OpenVpnProbe.speedGradeOf(p)), LinearLayout.LayoutParams(-2, -2).apply {
+                leftMargin = d(6)
+            })
+            val isConnected = p.server.ip == tempCurrentServerIp &&
+                (OpenVpnController.state == OpenVpnController.State.CONNECTED ||
+                    OpenVpnController.state == OpenVpnController.State.CONNECTING)
+            if (isConnected) {
+                topRow.addView(UiKit.chip(this, "지금 연결", Color.WHITE, UiKit.ACCENT_DARK), LinearLayout.LayoutParams(-2, -2).apply {
+                    leftMargin = d(6)
+                })
+            }
+            val port = p.server.ovpn.primaryRemote?.port ?: 0
+            val ipText = UiKit.text(this, "${p.server.ip}:$port", 13f, UiKit.INK, bold = true, mono = true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val sub = UiKit.text(
+                this,
+                tempProbeDetail(p) + " · " + (if (p.handshakeOk) "핸드셰이크 확인" else "연결 확인"),
+                11f, UiKit.INK_DIM
+            ).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            col.addView(topRow)
+            col.addView(ipText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = d(5) })
+            col.addView(sub, LinearLayout.LayoutParams(-1, -2).apply { topMargin = d(2) })
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+            return row
+        }
+
+        var dialog: AlertDialog? = null
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = shown.size
+            override fun getItem(position: Int): Any = shown[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+                buildRow(position, shown[position])
+        }
+        adapterRef = adapter
+        listView.adapter = adapter
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val chosen = shown.getOrNull(position) ?: return@setOnItemClickListener
+            dialog?.dismiss()
+            tempCheckBadge = ""
+            tempCheckBlocked = false
+            requestTempOpenVpnConnect(chosen.server)
+        }
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle("연결 가능한 빠른 서버 (${base.size}개)")
+            .setView(content)
             .setPositiveButton("다시 찾기") { _, _ -> startTempVpnAuto() }
             .setNegativeButton("닫기", null)
-            .show()
+            .create()
+        dialog.show()
     }
 
     private fun stopTempOpenVpn() {
         val wasAuto = tempAutoRunning.get()
+        val wasPending = tempConnectPending
         tempAutoCancel.set(true)
+        tempConnectSeq.cancel()
+        pendingTempServer = null
+        pendingTempSeq = 0
+        tempConnectPending = false
         val st = OpenVpnController.state
         if (!wasAuto && st == OpenVpnController.State.IDLE && !OpenVpnController.isActive()) {
-            Toast.makeText(this, "임시 OpenVPN이 꺼져 있습니다.", Toast.LENGTH_SHORT).show()
+            if (wasPending) {
+                Toast.makeText(this, "예약된 연결을 취소했습니다.", Toast.LENGTH_SHORT).show()
+                syncTempOpenVpnCard()
+            } else {
+                Toast.makeText(this, "임시 OpenVPN이 꺼져 있습니다.", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         OpenVpnController.disconnect(this)
@@ -3067,18 +3608,40 @@ class MainActivity : Activity() {
             text = title
             textSize = 14f
             setTextColor(UiKit.INK)
+            setTypeface(null, Typeface.BOLD)
             isChecked = FeatureFlags.isEnabled(context, key)
             setOnCheckedChangeListener { _, isChecked ->
                 FeatureFlags.setEnabled(context, key, isChecked)
+                syncFeatureChip(key)
                 applyFeatureChange(key, isChecked)
             }
         }
+        val chip = UiKit.chip(this, "ON", UiTheme.OK_FG, UiTheme.OK_BG)
+        featureChips[key] = chip
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(sw, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(chip)
         val descTv = UiKit.text(this, desc, 11f, UiKit.INK_FAINT).apply {
             setPadding(0, UiKit.dp(this@MainActivity, 4f), 0, 0)
         }
-        card.addView(sw)
+        card.addView(head)
         card.addView(descTv)
+        syncFeatureChip(key)
         return card
+    }
+
+    private fun syncFeatureChip(key: String) {
+        val chip = featureChips[key] ?: return
+        val on = FeatureFlags.isEnabled(this, key)
+        UiKit.repaintChip(
+            chip,
+            if (on) "ON" else "OFF",
+            if (on) UiTheme.OK_BG else UiTheme.CHIP_BG,
+            if (on) UiTheme.OK_FG else UiTheme.INK_DIM
+        )
     }
 
     private fun getAdGuardStatus(): String {
@@ -3095,6 +3658,7 @@ class MainActivity : Activity() {
     }
 
     private fun applyFeatureChange(key: String, enabled: Boolean) {
+        syncFeatureChip(key)
         when (key) {
             FeatureFlags.ADBLOCK_ENABLED -> {
                 if (enabled && AdBlockFilterManager.size() == 0) {

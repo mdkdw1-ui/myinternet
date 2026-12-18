@@ -436,7 +436,7 @@ object VpnGateClient {
     /** 활성 로컬 SOCKS5 프록시 후보(내장 Xray SOCKS-in). */
     val LOCAL_SOCKS_CANDIDATES = listOf("127.0.0.1" to EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
 
-    private const val USER_AGENT = "MyInternet/1.29 (Android)"
+    private const val USER_AGENT = "MyInternet/1.30 (Android)"
     private const val MAX_BODY_BYTES = 32 * 1024 * 1024
     private const val MAX_REDIRECTS = 3
     private const val DOH_CONNECT_TIMEOUT_MS = 3500

@@ -105,6 +105,7 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
         }
     }
 
+    @Synchronized
     private fun setState(newState: State) {
         if (state == newState) return
         val prev = state
@@ -190,8 +191,12 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
             prefs().edit().putString(prefLabel, activeLabel).apply()
             // 새 연결을 시작하면 이전 disconnect() 가 예약한 강제 정리(2.6초)를 무효화한다.
             disconnectSeq++
-            state = State.CONNECTING
-            notifyState()
+            val prevState = state
+            setState(State.CONNECTING)
+            if (prevState == State.CONNECTING) {
+                // 이미 CONNECTING 이던 경우에도 UI 에 새 라벨을 반영한다.
+                notifyState()
+            }
 
             VPNLaunchHelper.startOpenVpn(profile, context.applicationContext, "myinternet", false)
             mainHandler.postDelayed(connectTimeoutRunnable, 30_000L)
@@ -200,8 +205,8 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
         } catch (t: Throwable) {
             lastError = t.message ?: t.javaClass.simpleName
             AppLog.e("openvpn", "임시 OpenVPN 시작 실패", t)
-            state = State.FAILED
             connectStartedAtMs = 0L
+            setState(State.FAILED)
             notifyState()
             false
         }
@@ -218,9 +223,8 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
             return
         }
         if (state != State.DISCONNECTING) {
-            state = State.DISCONNECTING
             statusDetail = "OpenVPN 해제 중"
-            notifyState()
+            setState(State.DISCONNECTING)
         }
         val intent = Intent(ctx, OpenVPNService::class.java).apply {
             action = OpenVPNService.START_SERVICE
@@ -275,6 +279,7 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
         }, 2600L)
     }
 
+    @Synchronized
     fun resetInternal(ctx: Context? = appContext) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         state = State.IDLE
@@ -337,10 +342,13 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
 
         when (level) {
             ConnectionStatus.LEVEL_CONNECTED -> {
-                lastError = ""
-                if (connectedAtMs <= 0L) connectedAtMs = System.currentTimeMillis()
-                mainHandler.removeCallbacks(connectTimeoutRunnable)
-                setState(State.CONNECTED)
+                // 끊는 중에 엔진이 뒤늦게 CONNECTED 를 보내도 다시 연결됨으로 되돌리지 않는다.
+                if (state != State.DISCONNECTING) {
+                    lastError = ""
+                    if (connectedAtMs <= 0L) connectedAtMs = System.currentTimeMillis()
+                    mainHandler.removeCallbacks(connectTimeoutRunnable)
+                    setState(State.CONNECTED)
+                }
             }
             ConnectionStatus.LEVEL_CONNECTING_SERVER_REPLIED,
             ConnectionStatus.LEVEL_CONNECTING_NO_SERVER_REPLY_YET,
@@ -348,12 +356,16 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
                 if (state != State.DISCONNECTING) setState(State.CONNECTING)
             }
             ConnectionStatus.LEVEL_AUTH_FAILED -> {
-                lastError = msg.ifEmpty { "OpenVPN 인증 실패" }
-                setState(State.FAILED)
+                if (state != State.DISCONNECTING) {
+                    lastError = msg.ifEmpty { "OpenVPN 인증 실패" }
+                    setState(State.FAILED)
+                }
             }
             ConnectionStatus.LEVEL_NONETWORK -> {
-                lastError = msg.ifEmpty { "네트워크 연결 없음" }
-                setState(State.FAILED)
+                if (state != State.DISCONNECTING) {
+                    lastError = msg.ifEmpty { "네트워크 연결 없음" }
+                    setState(State.FAILED)
+                }
             }
             ConnectionStatus.LEVEL_VPNPAUSED -> {
                 if (state == State.CONNECTED) setState(State.CONNECTING)

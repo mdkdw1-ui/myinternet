@@ -73,13 +73,13 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     fun start() {
-        running = true
         val ss = ServerSocket()
         ss.reuseAddress = true
         val addr = if (bindHost.isNullOrBlank()) InetSocketAddress(port) else InetSocketAddress(bindHost, port)
         ss.bind(addr)
         server = ss
         boundPort = ss.localPort
+        running = true
         AppLog.i("srv", "SOCKS5 서버 시작 ${bindHost ?: "*"}:$boundPort")
         try {
             if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
@@ -94,6 +94,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 } catch (e: Exception) {
                     if (!running) break
                     AppLog.e("srv", "accept 오류", e)
+                    // 서버 소켓이 일시적으로 망가지며 오류가 연속으로 날 때 CPU 가 100% 로 도는 것을 막는다.
+                    try { Thread.sleep(50) } catch (_: InterruptedException) { break }
                 }
             }
         }

@@ -161,43 +161,50 @@ object OpenVpnProbe {
         if (targets.isEmpty()) {
             return ServerProbe(server, false, false, 0, "udp", "유효한 서버 주소 없음 (${server.ip}/${remote.host})")
         }
-        val sock = try { DatagramSocket() } catch (t: Throwable) {
-            return ServerProbe(server, false, false, 0, "udp", t.message ?: "socket 오류")
-        }
-        return try {
-            sock.connect(targets.first(), remote.port)
-            sock.soTimeout = timeoutMs
-            val session = ByteArray(8).also { random.nextBytes(it) }
-            val packet = buildHardResetPacket(session)
-            var best = ServerProbe(server, false, false, 0, "udp", "응답 없음")
-            for (attempt in 0 until 2) {
-                val t0 = System.nanoTime()
-                sock.send(DatagramPacket(packet, packet.size))
-                val buf = ByteArray(2048)
-                val rx = DatagramPacket(buf, buf.size)
-                try {
-                    sock.receive(rx)
-                    val ms = (((System.nanoTime() - t0) / 1_000_000L).toInt()).coerceAtLeast(1)
-                    val data = buf.copyOf(rx.length)
-                    val hs = isHardResetServerReply(data)
-                    return ServerProbe(
-                        server = server,
-                        reachable = true,
-                        handshakeOk = hs,
-                        latencyMs = ms,
-                        proto = "udp",
-                        error = if (hs) "" else "예상과 다른 응답"
-                    )
-                } catch (_: SocketTimeoutException) {
-                    // 다음 시도
-                }
+        // v1.30: TCP 처럼 UDP 도 유효 주소를 차례로 시도한다.
+        // 예전에는 첫 주소에서 응답이 없으면 남은 주소(예: 호스트명의 다른 A 레코드)를 보지 않았다.
+        var lastError = "응답 없음"
+        for ((idx, target) in targets.withIndex()) {
+            val sock = try { DatagramSocket() } catch (t: Throwable) {
+                lastError = t.message ?: "socket 오류"
+                continue
             }
-            best
-        } catch (t: Throwable) {
-            ServerProbe(server, false, false, 0, "udp", t.message ?: t.javaClass.simpleName)
-        } finally {
-            try { sock.close() } catch (_: Throwable) {}
+            try {
+                sock.connect(target, remote.port)
+                sock.soTimeout = timeoutMs
+                val session = ByteArray(8).also { random.nextBytes(it) }
+                val packet = buildHardResetPacket(session)
+                // 첫 주소는 두 번, 다음 주소들은 지연을 줄이기 위해 한 번만 보낸다.
+                val attempts = if (idx == 0) 2 else 1
+                for (attempt in 0 until attempts) {
+                    val t0 = System.nanoTime()
+                    sock.send(DatagramPacket(packet, packet.size))
+                    val buf = ByteArray(2048)
+                    val rx = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(rx)
+                        val ms = (((System.nanoTime() - t0) / 1_000_000L).toInt()).coerceAtLeast(1)
+                        val data = buf.copyOf(rx.length)
+                        val hs = isHardResetServerReply(data)
+                        return ServerProbe(
+                            server = server,
+                            reachable = true,
+                            handshakeOk = hs,
+                            latencyMs = ms,
+                            proto = "udp",
+                            error = if (hs) "" else "예상과 다른 응답"
+                        )
+                    } catch (_: SocketTimeoutException) {
+                        // 다음 시도 / 다음 주소
+                    }
+                }
+            } catch (t: Throwable) {
+                lastError = t.message ?: t.javaClass.simpleName
+            } finally {
+                try { sock.close() } catch (_: Throwable) {}
+            }
         }
+        return ServerProbe(server, false, false, 0, "udp", lastError)
     }
 
     fun probeAll(

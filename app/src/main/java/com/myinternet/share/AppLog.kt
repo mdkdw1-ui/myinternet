@@ -15,7 +15,9 @@ import java.util.concurrent.TimeUnit
 object AppLog {
     private var file: File? = null
     private var appCtx: Context? = null
-    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    // SimpleDateFormat 은 스레드 안전하지 않다. AppLog 는 여러 스레드(서비스·프로브·UI)에서
+    // 동시에 불리므로 스레드마다 따로 만들어 날짜 문자열이 깨지거나 예외가 나지 않게 한다.
+    private val fmt = ThreadLocal.withInitial { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US) }
     private const val MAX = 400_000L
     const val DIAG_PORT = 19819
 
@@ -158,7 +160,7 @@ object AppLog {
     fun log(level: String, tag: String, msg: String, t: Throwable? = null) {
         android.util.Log.println(if (level == "E") android.util.Log.ERROR else android.util.Log.INFO, "MI-$tag", msg)
         val f = file ?: return
-        val timestamp = fmt.format(Date())
+        val timestamp = (fmt.get() ?: SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)).format(Date())
         val trace = if (t != null) android.util.Log.getStackTraceString(t) else null
 
         ioExecutor.execute {
@@ -222,7 +224,7 @@ object AppLog {
         var p: Process? = null
         return try {
             p = Runtime.getRuntime().exec(cmd)
-            Thread { try { p.errorStream.bufferedReader().readText() } catch (_: Exception) {} }.start()
+            Thread { try { p.errorStream.bufferedReader().readText() } catch (_: Exception) {} }.apply { isDaemon = true }.start()
             val out = p.inputStream.bufferedReader().readText()
             p.waitFor(3, TimeUnit.SECONDS)
             out

@@ -57,8 +57,22 @@ class FirewallActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setupSystemBars()
         buildUI()
         loadInstalledApps()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setupSystemBars() {
+        try {
+            window.statusBarColor = UiTheme.NAVY_DEEP
+            window.navigationBarColor = UiKit.BG
+            var flags = window.decorView.systemUiVisibility
+            flags = flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            window.decorView.systemUiVisibility = flags
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onResume() {
@@ -72,13 +86,14 @@ class FirewallActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F5F7FA"))
+            setBackgroundColor(UiKit.BG)
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#1565C0"))
+            setBackground(UiKit.gradient(this@FirewallActivity, intArrayOf(UiTheme.NAVY_DEEP, 0xFF143C55.toInt()), 0f))
+            elevation = (4 * d)
             setPadding(pad, (12 * d).toInt(), pad, (12 * d).toInt())
         }
         val btnBack = Button(this).apply {
@@ -90,10 +105,12 @@ class FirewallActivity : Activity() {
         }
         val titleTv = TextView(this).apply {
             text = "🛡️ 앱별 방화벽 설정"
-            textSize = 18f
+            textSize = 17f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
         val btnClear = Button(this).apply {
             text = "초기화"
@@ -115,9 +132,9 @@ class FirewallActivity : Activity() {
 
         val controlCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
-            setPadding(pad, (10 * d).toInt(), pad, (10 * d).toInt())
-            elevation = 4f
+            setBackground(UiKit.rounded(this@FirewallActivity, 18f, UiKit.SURFACE, 1f, UiKit.BORDER))
+            setPadding(pad, (12 * d).toInt(), pad, (12 * d).toInt())
+            elevation = (3 * d)
         }
 
         swEnable = Switch(this).apply {
@@ -191,8 +208,11 @@ class FirewallActivity : Activity() {
         btnUsageAccess = Button(this).apply {
             text = "⚠️ 사용 정보 접근 권한 허용하기 (백그라운드 앱 판별에 필요)"
             textSize = 12f
-            setBackgroundColor(Color.parseColor("#FFF3E0"))
-            setTextColor(Color.parseColor("#E65100"))
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            setBackground(UiKit.withRipple(this@FirewallActivity, UiKit.rounded(this@FirewallActivity, 12f, UiTheme.WARN_BG, 1f, 0xFFF0D3A6.toInt()), onLight = true))
+            setTextColor(UiTheme.WARN_FG)
+            stateListAnimator = null
             setOnClickListener {
                 ForegroundAppTracker.openUsageAccessSettings(this@FirewallActivity)
             }
@@ -200,8 +220,8 @@ class FirewallActivity : Activity() {
 
         tvSummary = TextView(this).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#1565C0"))
-            setPadding(0, (6 * d).toInt(), 0, 0)
+            setTextColor(UiKit.ACCENT_DARK)
+            setPadding(0, (8 * d).toInt(), 0, 0)
         }
 
         controlCard.addView(swEnable)
@@ -217,10 +237,12 @@ class FirewallActivity : Activity() {
 
         etSearch = EditText(this).apply {
             hint = "앱 이름 또는 패키지명 검색..."
-            textSize = 14f
+            textSize = 13f
             setSingleLine(true)
-            setBackgroundColor(Color.WHITE)
-            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
+            setTextColor(UiKit.INK)
+            setHintTextColor(UiKit.INK_FAINT)
+            setBackground(UiKit.rounded(this@FirewallActivity, 14f, UiKit.SURFACE, 1f, UiKit.BORDER))
+            setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -265,8 +287,11 @@ class FirewallActivity : Activity() {
         val btnSelectAll = Button(this).apply {
             text = "현재 목록 모두 선택"
             textSize = 12f
-            setBackgroundColor(Color.parseColor("#E3F2FD"))
-            setTextColor(Color.parseColor("#1565C0"))
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            stateListAnimator = null
+            setBackground(UiKit.withRipple(this@FirewallActivity, UiKit.rounded(this@FirewallActivity, 12f, UiTheme.CHIP_BG), onLight = true))
+            setTextColor(UiTheme.CHIP_FG)
             setOnClickListener {
                 FirewallManager.setAppsSelected(this@FirewallActivity, filteredApps.map { it.packageName }, true)
                 hasChanges = true
@@ -277,8 +302,11 @@ class FirewallActivity : Activity() {
         val btnUnselectAll = Button(this).apply {
             text = "현재 목록 선택 해제"
             textSize = 12f
-            setBackgroundColor(Color.parseColor("#ECEFF1"))
-            setTextColor(Color.parseColor("#37474F"))
+            isAllCaps = false
+            setTypeface(null, Typeface.BOLD)
+            stateListAnimator = null
+            setBackground(UiKit.withRipple(this@FirewallActivity, UiKit.rounded(this@FirewallActivity, 12f, UiKit.SURFACE, 1f, UiKit.BORDER), onLight = true))
+            setTextColor(UiKit.INK_DIM)
             setOnClickListener {
                 FirewallManager.setAppsSelected(this@FirewallActivity, filteredApps.map { it.packageName }, false)
                 hasChanges = true
@@ -323,12 +351,16 @@ class FirewallActivity : Activity() {
         swWg.isEnabled = enabled && mode != FirewallManager.Mode.FOREGROUND_ONLY
 
         fun styleBtn(b: Button, active: Boolean, activeColor: String) {
+            b.stateListAnimator = null
             if (active) {
-                b.setBackgroundColor(Color.parseColor(activeColor))
+                val c = Color.parseColor(activeColor)
+                b.setBackground(UiKit.withRipple(this, UiKit.rounded(this, 12f, c)))
                 b.setTextColor(Color.WHITE)
+                b.elevation = 2 * resources.displayMetrics.density
             } else {
-                b.setBackgroundColor(Color.parseColor("#E0E0E0"))
-                b.setTextColor(Color.parseColor("#424242"))
+                b.setBackground(UiKit.withRipple(this, UiKit.rounded(this, 12f, UiTheme.CHIP_BG, 1f, UiKit.BORDER), onLight = true))
+                b.setTextColor(UiKit.INK_DIM)
+                b.elevation = 0f
             }
         }
 
@@ -348,12 +380,13 @@ class FirewallActivity : Activity() {
 
     private fun updateTabButtons() {
         for ((tab, btn) in tabButtons) {
+            btn.stateListAnimator = null
             if (tab == currentTab) {
-                btn.setBackgroundColor(Color.parseColor("#1565C0"))
+                btn.setBackground(UiKit.withRipple(this, UiKit.rounded(this, 12f, UiKit.ACCENT_DARK)))
                 btn.setTextColor(Color.WHITE)
             } else {
-                btn.setBackgroundColor(Color.WHITE)
-                btn.setTextColor(Color.parseColor("#333333"))
+                btn.setBackground(UiKit.withRipple(this, UiKit.rounded(this, 12f, UiKit.SURFACE, 1f, UiKit.BORDER), onLight = true))
+                btn.setTextColor(UiKit.INK_DIM)
             }
         }
     }

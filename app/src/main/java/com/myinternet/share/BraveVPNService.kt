@@ -258,7 +258,7 @@ class BraveVPNService : VpnService() {
     }
 
     private fun startTunnelLocked(host: String, mode: String) {
-        stopTunnel()
+        stopTunnelLocked()
         LocalDnsMap.reset()
         try {
             System.setProperty("java.io.tmpdir", filesDir.absolutePath)
@@ -683,7 +683,16 @@ class BraveVPNService : VpnService() {
         }
     }
 
+    /**
+     * v1.30: 종료도 시작과 같은 lock 으로 직렬화한다.
+     * onRevoke/onDestroy(메인 스레드)와 망 복구·재부착 스레드가 동시에 들어오면
+     * startTunnelLocked 도중 stop 이 끼어들어 새 터널을 바로 내리는 경쟁을 막는다.
+     */
     private fun stopTunnel() {
+        synchronized(tunnelLock) { stopTunnelLocked() }
+    }
+
+    private fun stopTunnelLocked() {
         unregisterNetworkWatch()
         releaseKeepAwake()
         statsThread?.interrupt()
