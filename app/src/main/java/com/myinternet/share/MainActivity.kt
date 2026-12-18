@@ -39,6 +39,7 @@ class MainActivity : Activity() {
     private var btnTempVpnNext: Button? = null
     private var tempCheckUrlEt: EditText? = null
     private var swTempExcludeKr: Switch? = null
+    private var swTempPreferUs: Switch? = null
     @Volatile private var tempCandidates: List<ServerProbe> = emptyList()
     @Volatile private var tempCandidatesEmptyNote: String = ""
     private val tempAutoRunning = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -383,9 +384,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.27"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.28"
         } catch (_: Throwable) {
-            "1.27"
+            "1.28"
         }
     }
 
@@ -2155,6 +2156,27 @@ class MainActivity : Activity() {
             .edit().putBoolean(KEY_TEMP_EXCLUDE_KR, excludeKr).apply()
     }
 
+    /** v1.28: 미국(US) 서버 우선 토글 설정 — 기본값 true(미국 우선). */
+    private fun loadTempPreferUs(): Boolean =
+        getSharedPreferences(PREFS_TEMP_OPENVPN, MODE_PRIVATE)
+            .getBoolean(KEY_TEMP_PREFER_US, true)
+
+    private fun saveTempPreferUs(preferUs: Boolean) {
+        getSharedPreferences(PREFS_TEMP_OPENVPN, MODE_PRIVATE)
+            .edit().putBoolean(KEY_TEMP_PREFER_US, preferUs).apply()
+    }
+
+    /**
+     * v1.28: 프로브로 추린 기본 후보(tempCandidates, 품질순·/16 다양성)에
+     * 사용자의 '미국(US) 우선' 설정을 적용한 시도 순서를 돌려준다.
+     * 토글을 바꾸면 다시 프로브하지 않고도 다음 후보 선택부터 바로 반영된다.
+     */
+    private fun preferredCandidates(): List<ServerProbe> {
+        val base = tempCandidates
+        if (base.isEmpty()) return base
+        return if (loadTempPreferUs()) VpnGateSelector.prioritizeUsFirst(base) { it.server } else base
+    }
+
     /** 화면 입력란의 "열림 확인할 주소" (비어 있으면 사이트 확인을 건넌다). */
     private fun currentTempCheckUrl(): String {
         val et = tempCheckUrlEt
@@ -2178,8 +2200,8 @@ class MainActivity : Activity() {
         val desc = UiKit.text(
             this,
             "Cloudflare 'Sorry, you have been blocked' 등으로 내장 우회가 막힐 때만 쓰는 임시 통로입니다.\n" +
-                "최신 공개 OpenVPN 목록에서 상위 50개를 뽑아(같은 /16 대역이 독점하지 않게 다양하게, 한국 서버 제외 토글이 켜져 있으면 KR 서버 제외) 연결·속도를 병렬로 검증하고, " +
-                "확인 주소가 실제로 열리는 서버가 나올 때까지 차단/실패한 서버를 건너뛰며 자동으로 다음 대역 서버를 시도합니다.",
+                "최신 공개 OpenVPN 목록에서 최대 150개를 뽑아(같은 /16 대역·한 나라가 독점하지 않게 다양하게, 한국 서버 제외 토글이 켜져 있으면 KR 서버 제외, 미국 우선 토글이 켜져 있으면 US → 그 외 나라 → JP 순) 연결·속도를 병렬로 검증하고, " +
+                "확인 주소가 실제로 열리는 서버가 나올 때까지 차단/실패한 서버를 건너뛰며 자동으로 다음 후보(최대 25개)를 시도합니다.",
             11f, UiKit.INK_DIM
         ).apply { setPadding(0, UiKit.dp(this@MainActivity, 6f), 0, UiKit.dp(this@MainActivity, 8f)) }
 
@@ -2242,6 +2264,37 @@ class MainActivity : Activity() {
         excludeKrBox.addView(excludeKrSwitch)
         excludeKrBox.addView(excludeKrDesc)
 
+        // v1.28: 미국(US) 서버 우선 토글 (기본값 ON, SharedPreferences "temp_openvpn" / prefer_us 에 저장)
+        val preferUsSwitch = Switch(this).apply {
+            text = "미국(US) 서버 우선"
+            textSize = 13f
+            setTextColor(UiKit.INK)
+            setTypeface(null, Typeface.BOLD)
+            isChecked = loadTempPreferUs()
+            setOnCheckedChangeListener { _, isChecked ->
+                saveTempPreferUs(isChecked)
+                onTempPreferUsChanged(isChecked)
+            }
+        }
+        swTempPreferUs = preferUsSwitch
+        val preferUsDesc = UiKit.text(
+            this,
+            "켜면 미국(US) 서버를 먼저, 그다음 한국·일본을 뺀 여러 나라를 번갈아(국가별 라운드로빈), 일본(JP)은 맨 뒤로 시도합니다. 일본 219.100.* 같은 유명 공용 대역은 그보다도 더 뒤로 밀립니다.",
+            10f, UiKit.INK_FAINT
+        ).apply {
+            setPadding(UiKit.dp(this@MainActivity, 2f), UiKit.dp(this@MainActivity, 2f), 0, 0)
+        }
+        val preferUsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackground(UiKit.rounded(this@MainActivity, 10f, 0xFFFAF7FF.toInt()))
+            setPadding(
+                UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 6f),
+                UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 6f)
+            )
+        }
+        preferUsBox.addView(preferUsSwitch)
+        preferUsBox.addView(preferUsDesc)
+
         val statusTv = UiKit.text(this, "○ 꺼짐 · 필요할 때만 한 번 누르세요", 12f, UiKit.INK_DIM, bold = true).apply {
             setBackground(UiKit.rounded(this@MainActivity, 10f, 0xFFFAF7FF.toInt()))
             setPadding(UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 8f),
@@ -2251,7 +2304,7 @@ class MainActivity : Activity() {
         tvTempVpnStatus = statusTv
 
         val autoBtn = UiKit.button(
-            this, "열리는 서버 자동 찾기 (상위 50개)",
+            this, "열리는 서버 자동 찾기 (최대 150개)",
             0xFF4A148C.toInt(), heightDp = 46f, sizeSp = 13f
         ).apply { setOnClickListener { startTempVpnAuto() } }
         btnTempVpnAuto = autoBtn
@@ -2291,6 +2344,9 @@ class MainActivity : Activity() {
         card.addView(urlEt, LinearLayout.LayoutParams(-1, -2))
         card.addView(excludeKrBox, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = UiKit.dp(this@MainActivity, 8f)
+        })
+        card.addView(preferUsBox, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = UiKit.dp(this@MainActivity, 6f)
         })
         card.addView(statusTv, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = UiKit.dp(this@MainActivity, 8f)
@@ -2333,6 +2389,18 @@ class MainActivity : Activity() {
         if (!tempAutoRunning.get()) syncTempOpenVpnCard()
     }
 
+    /** v1.28: 미국(US) 우선 토글 변경 시 안내한다. 후보 순서는 [preferredCandidates]가 즉시 반영한다. */
+    private fun onTempPreferUsChanged(preferUs: Boolean) {
+        AppLog.i("openvpn", "미국(US) 우선 토글=${if (preferUs) "ON" else "OFF"}")
+        val msg = if (preferUs) {
+            "미국(US) 우선 ON — 미국 → 그 외 나라(라운드로빈) → 일본 순으로 시도합니다"
+        } else {
+            "미국(US) 우선 OFF — 점수순 대역 다양성 순서로 시도합니다"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        if (!tempAutoRunning.get()) syncTempOpenVpnCard()
+    }
+
     private fun syncTempOpenVpnCard() {
         val statusTv = tvTempVpnStatus ?: return
         val autoBtn = btnTempVpnAuto ?: return
@@ -2346,12 +2414,16 @@ class MainActivity : Activity() {
             it.isEnabled = !busy
             it.alpha = if (!busy) 1f else 0.55f
         }
+        swTempPreferUs?.let {
+            it.isEnabled = !busy
+            it.alpha = if (!busy) 1f else 0.55f
+        }
         autoBtn.text = when {
             busy -> "열리는 서버 찾는 중…"
             st == OpenVpnController.State.CONNECTED ->
                 if (hasUrl) "다시 열리는 서버 자동 찾기" else "다시 추출해서 더 빠른 서버로 연결"
-            hasUrl -> "열리는 서버 자동 찾기 (상위 50개)"
-            else -> "자동 추출 · 테스트 · 연결 (상위 50개)"
+            hasUrl -> "열리는 서버 자동 찾기 (최대 150개)"
+            else -> "자동 추출 · 테스트 · 연결 (최대 150개)"
         }
 
         val text: String
@@ -2388,9 +2460,10 @@ class MainActivity : Activity() {
                     text = "✕ $tempLastError"
                     color = UiKit.FAIL
                 } else if (tempCandidates.isNotEmpty()) {
-                    val first = tempCandidates.first()
+                    val first = preferredCandidates().first()
                     val krNote = if (loadTempExcludeKr()) " · 한국 제외" else ""
-                    text = "○ 꺼짐 · 연결 가능한 후보 ${tempCandidates.size}개 (1위 ${first.server.country} ${first.latencyMs}ms)$krNote"
+                    val usNote = if (loadTempPreferUs()) " · 미국 우선" else ""
+                    text = "○ 꺼짐 · 연결 가능한 후보 ${tempCandidates.size}개 (1위 ${first.server.country} ${first.latencyMs}ms)$krNote$usNote"
                     color = UiKit.INK_DIM
                 } else if (tempCandidatesEmptyNote.isNotEmpty()) {
                     text = tempCandidatesEmptyNote
@@ -2438,7 +2511,7 @@ class MainActivity : Activity() {
     /** 후보 중 현재 연결된 서버를 뺀 다음 순서(차단·실패한 대역은 뒤로)를 고른다. */
     private fun pickNextTempCandidate(): ServerProbe? {
         val excludeKr = loadTempExcludeKr()
-        val list = tempCandidates.filterNot { excludeKr && VpnGateSelector.isKorean(it.server) }
+        val list = preferredCandidates().filterNot { excludeKr && VpnGateSelector.isKorean(it.server) }
         if (list.isEmpty()) return null
         val cur = tempCurrentServerIp
         return list.firstOrNull { it.server.ip != cur && it.server.ip !in tempBlockedIps }
@@ -2465,9 +2538,9 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 한 번 누르면 VPNGate 목록 → 상위 50개(/16 대역 다양성) → 병렬 연결·속도 테스트 →
-     * 가장 빠른 후보부터 연결 → 확인 주소의 실제 열림(Cloudflare 차단 여부) 확인 →
-     * 차단/실패면 다른 대역의 다음 후보로 자동 전환 (v1.26, 최대 [MAX_TEMP_TRY]개).
+     * 한 번 누르면 VPNGate 목록 → 최대 150개(/16 대역 다양성, 미국 우선 시 US → 그 외 나라 라운드로빈 → JP) →
+     * 병렬 연결·속도 테스트 → 가장 빠른 후보부터 연결 → 확인 주소의 실제 열림(Cloudflare 차단 여부) 확인 →
+     * 차단/실패면 다음 후보로 자동 전환 (v1.26, v1.28에서 최대 [MAX_TEMP_TRY]개=25개로 확대).
      */
     private fun startTempVpnAuto() {
         if (!tempAutoRunning.compareAndSet(false, true)) return
@@ -2481,6 +2554,7 @@ class MainActivity : Activity() {
         tempProgressText = "◐ VPNGate 최신 목록 받는 중…"
         val checkUrl = currentTempCheckUrl()
         val excludeKr = loadTempExcludeKr()
+        val preferUs = loadTempPreferUs()
         runOnUiThread {
             if (!isFinishing && !isDestroyed) syncTempOpenVpnCard()
         }
@@ -2493,7 +2567,8 @@ class MainActivity : Activity() {
                 AppLog.i("openvpn", "VPNGate 파싱: 서버 ${all.servers.size}개 (전체 ${all.totalRows}, 제외 ${all.skippedRows}) source=${fetch.sourceUrl}")
                 val krCount = all.servers.count { VpnGateSelector.isKorean(it) }
                 AppLog.i("openvpn", "한국 서버 제외 토글=${if (excludeKr) "ON" else "OFF"} (KR 서버 ${krCount}개)")
-                val top = VpnGateSelector.selectTop(all.servers, VpnGateSelector.DEFAULT_LIMIT, excludeKr)
+                AppLog.i("openvpn", "미국(US) 우선 토글=${if (preferUs) "ON" else "OFF"} (US 서버 ${all.servers.count { VpnGateSelector.isUs(it) }}개)")
+                val top = VpnGateSelector.selectTop(all.servers, VpnGateSelector.DEFAULT_LIMIT, excludeKr, preferUs)
                 if (top.isEmpty()) {
                     val emptyMsg = if (excludeKr && krCount > 0) {
                         "한국 서버를 제외하니 남는 서버가 없습니다 — [한국 서버 제외 (KR)]를 끄고 다시 시도하세요"
@@ -2501,7 +2576,16 @@ class MainActivity : Activity() {
                     throw java.io.IOException(emptyMsg)
                 }
                 val distinctPrefixes = top.map { VpnGateSelector.prefix16(it.ip) }.distinct().size
-                AppLog.i("openvpn", "상위 ${top.size}개 추출: 서로 다른 /16 대역 $distinctPrefixes 개 (다양성 선별, 한국 제외=${if (excludeKr) "ON" else "OFF"})")
+                val usTop = top.count { VpnGateSelector.isUs(it) }
+                val jpTop = top.count { VpnGateSelector.isJapanese(it) }
+                val otherTop = top.size - usTop - jpTop
+                val otherCountries = top.filter { !VpnGateSelector.isUs(it) && !VpnGateSelector.isJapanese(it) }
+                    .map { VpnGateSelector.countryKey(it) }.distinct().size
+                AppLog.i(
+                    "openvpn",
+                    "상위 ${top.size}개 추출: 서로 다른 /16 대역 $distinctPrefixes 개 (다양성 선별, 한국 제외=${if (excludeKr) "ON" else "OFF"}, 미국 우선=${if (preferUs) "ON" else "OFF"}) " +
+                        "→ US $usTop · 그 외 ${otherTop}개(${otherCountries}개국) · JP $jpTop"
+                )
                 setTempProgress("◐ 최신 ${top.size}개 연결·속도 테스트 중… 0/${top.size}")
                 var lastUiAt = 0L
                 val probes = OpenVpnProbe.probeAll(
@@ -2517,28 +2601,39 @@ class MainActivity : Activity() {
                 }
                 val ranked = OpenVpnProbe.rankUsable(probes)
                 tempCandidates = ranked
+                // v1.28: 프로브 통과 후보에도 국가 우선순위를 적용한다 (US → 그 외 나라 라운드로빈 → JP, 공용 대역은 맨 뒤).
+                val ordered = if (preferUs) VpnGateSelector.prioritizeUsFirst(ranked) { it.server } else ranked
                 val hs = ranked.count { it.handshakeOk }
                 AppLog.i(
                     "openvpn",
                     "테스트 완료: ${ranked.size}/${top.size}개 사용 가능 (핸드셰이크 $hs, 캐시=${fetch.fromCache})" +
                         (if (fetch.warning.isNotEmpty()) " 경고=${fetch.warning}" else "")
                 )
-                if (ranked.isEmpty()) {
+                if (ordered.isNotEmpty()) {
+                    AppLog.i(
+                        "openvpn",
+                        "시도 순서(상위 ${minOf(10, ordered.size)}개): " +
+                            ordered.take(10).joinToString(", ") {
+                                "${it.server.countryShort.ifBlank { it.server.country }} ${it.server.ip}"
+                            }
+                    )
+                }
+                if (ordered.isEmpty()) {
                     failure = "연결 가능한 서버가 없습니다 (${top.size}개 중 응답 없음)"
                 } else {
-                    val maxTry = minOf(MAX_TEMP_TRY, ranked.size)
+                    val maxTry = minOf(MAX_TEMP_TRY, ordered.size)
                     var opened: VpnGateServer? = null
                     var openedResult: SiteCheckResult? = null
                     var lastReason = ""
                     for (i in 0 until maxTry) {
                         if (tempAutoCancel.get()) { cancelled = true; break }
-                        val cand = ranked[i]
+                        val cand = ordered[i]
                         val server = cand.server
                         val prefix = VpnGateSelector.prefix16(server.ip)
-                        setTempProgress("◐ 열리는 서버 찾는 중 ${i + 1}/$maxTry · ${server.country} ${server.ip} (/$prefix)")
+                        setTempProgress("◐ 열리는 서버 찾는 중 ${i + 1}/$maxTry (후보 ${ordered.size}개) · ${server.country} ${server.ip} (/$prefix)")
                         AppLog.i(
                             "openvpn",
-                            "자동 후보 ${i + 1}/$maxTry: ${server.country} ${server.ip} 대역=$prefix.0.0/16 " +
+                            "자동 후보 ${i + 1}/$maxTry (전체 ${ordered.size}개): ${server.country} ${server.ip} 대역=$prefix.0.0/16 " +
                                 "${cand.proto.uppercase()} ${cand.latencyMs}ms" +
                                 (if (checkUrl.isNotEmpty()) " → 확인 $checkUrl" else "")
                         )
@@ -2830,7 +2925,8 @@ class MainActivity : Activity() {
 
     private fun showTempCandidatesDialog() {
         val excludeKr = loadTempExcludeKr()
-        val list = tempCandidates.filterNot { excludeKr && VpnGateSelector.isKorean(it.server) }
+        val preferUs = loadTempPreferUs()
+        val list = preferredCandidates().filterNot { excludeKr && VpnGateSelector.isKorean(it.server) }
         if (list.isEmpty()) {
             Toast.makeText(this, "먼저 [열리는 서버 자동 찾기]를 눌러 주세요.", Toast.LENGTH_SHORT).show()
             return
@@ -2844,7 +2940,7 @@ class MainActivity : Activity() {
                 String.format(java.util.Locale.US, "%.0f Mbps", p.server.speedMbps)
         }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("연결 가능한 빠른 서버 (${list.size}개 · 다른 대역 우선" + (if (excludeKr) " · 한국 제외" else "") + ")")
+            .setTitle("연결 가능한 빠른 서버 (${list.size}개 · 다른 대역 우선" + (if (excludeKr) " · 한국 제외" else "") + (if (preferUs) " · 미국 우선" else "") + ")")
             .setItems(labels) { _, idx ->
                 val chosen = shown.getOrNull(idx) ?: return@setItems
                 tempCheckBadge = ""
@@ -2970,7 +3066,8 @@ class MainActivity : Activity() {
         private const val PREFS_TEMP_OPENVPN = "temp_openvpn"
         private const val KEY_TEMP_CHECK_URL = "check_url"
         private const val KEY_TEMP_EXCLUDE_KR = "exclude_kr"
-        private const val MAX_TEMP_TRY = 8
+        private const val KEY_TEMP_PREFER_US = "prefer_us"
+        private const val MAX_TEMP_TRY = 25
         private const val TEMP_CONNECT_TIMEOUT_MS = 18_000L
     }
 }

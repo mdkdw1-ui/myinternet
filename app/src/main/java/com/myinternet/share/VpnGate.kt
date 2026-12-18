@@ -192,10 +192,18 @@ object VpnGateCsvParser {
 }
 
 object VpnGateSelector {
-    const val DEFAULT_LIMIT = 50
+    /** v1.28: 프로브 대상 상한 — 전체 VPNGate 목록에서 최대 150개까지 추린다. */
+    const val DEFAULT_LIMIT = 150
 
     /** 같은 /16 대역에서 앞순위에 먼저 배치할 최대 개수 (v1.26). */
     const val MAX_PER_PREFIX16 = 2
+
+    /**
+     * v1.28: 일본(JP) 서버 중 잘 알려진 공용 대역(/16).
+     * 219.100.37.* (츠쿠바대 공용 VPNGate 대역), 130.158.75.* (VPNGate 공식 서버 대역)처럼
+     * 서버가 몰린 대역은 JP 후보 중에서도 맨 뒤로 배치한다.
+     */
+    val WELL_KNOWN_SHARED_JP_PREFIX16 = setOf("219.100", "130.158")
 
     /**
      * IPv4 주소의 /16 대역 키("a.b")를 돌려준다.
@@ -275,17 +283,113 @@ object VpnGateSelector {
     fun filterOutKorea(servers: List<VpnGateServer>): List<VpnGateServer> =
         servers.filterNot { isKorean(it) }
 
+    /** 미국(US) 서버인지 판별한다 (v1.28). */
+    fun isUs(server: VpnGateServer): Boolean =
+        server.countryShort.trim().equals("US", ignoreCase = true) ||
+            server.countryLong.contains("united states", ignoreCase = true)
+
+    /** 일본(JP) 서버인지 판별한다 (v1.28). */
+    fun isJapanese(server: VpnGateServer): Boolean =
+        server.countryShort.trim().equals("JP", ignoreCase = true) ||
+            server.countryLong.contains("japan", ignoreCase = true)
+
+    /** 일본 서버 중 잘 알려진 공용 대역(219.100.*, 130.158.*)인지. */
+    fun isWellKnownSharedJpPrefix(ip: String): Boolean =
+        prefix16(ip) in WELL_KNOWN_SHARED_JP_PREFIX16
+
+    /** 국가별 라운드로빈 키(가능하면 국가 코드, 없으면 국가명 소문자). */
+    fun countryKey(server: VpnGateServer): String {
+        val short = server.countryShort.trim().uppercase()
+        if (short.isNotEmpty()) return short
+        val long = server.countryLong.trim().lowercase()
+        return if (long.isNotEmpty()) long else "?"
+    }
+
+    /**
+     * v1.28: 국가별 라운드로빈. 이미 품질순으로 정렬된 목록을 받아
+     * 국가가 처음 등장한 순서(＝국가의 최고 품질 서버 순)대로 한 나라에서 1개씩 번갈아 뽑는다.
+     * 나라 안에서도 /16 대역 다양성을 적용해 같은 대역이 연달아 나오지 않게 한다.
+     */
+    fun <T> roundRobinByCountry(
+        ranked: List<T>,
+        limit: Int = ranked.size,
+        serverOf: (T) -> VpnGateServer
+    ): List<T> {
+        if (limit <= 0 || ranked.isEmpty()) return emptyList()
+        val byCountry = LinkedHashMap<String, MutableList<T>>()
+        for (item in ranked) {
+            val key = countryKey(serverOf(item))
+            byCountry.getOrPut(key) { ArrayList() } += item
+        }
+        val queues = byCountry.values.map { list ->
+            diversifyByPrefix16(list, list.size) { prefix16(serverOf(it).ip) }
+        }
+        val out = ArrayList<T>(minOf(limit, ranked.size))
+        var round = 0
+        while (out.size < limit) {
+            var any = false
+            for (q in queues) {
+                if (round < q.size) {
+                    out += q[round]
+                    any = true
+                    if (out.size >= limit) break
+                }
+            }
+            if (!any) break
+            round++
+        }
+        return out
+    }
+
+    /**
+     * v1.28: 미국(US)·비주류 국가 우선 정렬. 이미 품질순으로 정렬된 목록을 받아
+     *  1순위 US — 품질 순 + /16 대역 다양성
+     *  2순위 그 외 국가(JP·KR 제외) — 국가별 라운드로빈 + /16 대역 다양성
+     *  3순위 JP — 일반 대역 먼저, 219.100.* 같은 유명 공용 대역은 맨 뒤로
+     * 순서로 재배치한다. (KR 제외는 [selectTop]·호출부에서 먼저 적용한다.)
+     */
+    fun <T> prioritizeUsFirst(
+        ranked: List<T>,
+        limit: Int = ranked.size,
+        serverOf: (T) -> VpnGateServer
+    ): List<T> {
+        if (limit <= 0 || ranked.isEmpty()) return emptyList()
+        val us = ArrayList<T>()
+        val other = ArrayList<T>()
+        val jpPlain = ArrayList<T>()
+        val jpShared = ArrayList<T>()
+        for (item in ranked) {
+            val s = serverOf(item)
+            when {
+                isUs(s) -> us += item
+                isJapanese(s) -> if (isWellKnownSharedJpPrefix(s.ip)) jpShared += item else jpPlain += item
+                else -> other += item
+            }
+        }
+        val out = ArrayList<T>(minOf(limit, ranked.size))
+        out += diversifyByPrefix16(us, limit) { prefix16(serverOf(it).ip) }
+        if (out.size < limit) out += roundRobinByCountry(other, limit - out.size, serverOf)
+        if (out.size < limit) out += diversifyByPrefix16(jpPlain, limit - out.size) { prefix16(serverOf(it).ip) }
+        if (out.size < limit) out += diversifyByPrefix16(jpShared, limit - out.size) { prefix16(serverOf(it).ip) }
+        return out.take(limit)
+    }
+
     /**
      * "최근 50개 추출" — 지금 받은 VPNGate 목록에서 유효한 설정만 골라
      * VPNGate 신뢰 점수(Score) → 측정 속도(Speed) → 핑(Ping) 순으로 정렬한 뒤,
      * /16 대역 다양성([diversifyByPrefix16])을 적용해 상위 N개를 고른다 (v1.26).
      *
+     * v1.28: 기본 상한을 150개로 늘리고, preferUs=true면
+     * US → 비주류 국가(국가별 라운드로빈) → JP(공용 대역은 맨 뒤) 순으로 배치한다.
+     *
      * @param excludeKr true면 한국(KR) 서버를 먼저 걸러낸 뒤 상위 N개를 고른다 (v1.27).
+     * @param preferUs true면 미국(US) 서버를 최우선, 일본(JP)을 후순위로 배치한다 (v1.28).
      */
     fun selectTop(
         servers: List<VpnGateServer>,
         limit: Int = DEFAULT_LIMIT,
-        excludeKr: Boolean = false
+        excludeKr: Boolean = false,
+        preferUs: Boolean = false
     ): List<VpnGateServer> {
         if (limit <= 0) return emptyList()
         val valid = servers.filter { it.ovpn.isValid && it.ovpn.primaryRemote != null }
@@ -296,6 +400,7 @@ object VpnGateSelector {
                 .thenBy { if (it.pingMs > 0) it.pingMs else Int.MAX_VALUE }
                 .thenBy { it.ip }
         )
+        if (preferUs) return prioritizeUsFirst(sorted, limit) { it }
         return diversifyByPrefix16(sorted, limit) { prefix16(it.ip) }
     }
 }
@@ -328,7 +433,7 @@ object VpnGateClient {
     /** 활성 로컬 SOCKS5 프록시 후보(내장 Xray SOCKS-in). */
     val LOCAL_SOCKS_CANDIDATES = listOf("127.0.0.1" to EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
 
-    private const val USER_AGENT = "MyInternet/1.27 (Android)"
+    private const val USER_AGENT = "MyInternet/1.28 (Android)"
     private const val MAX_BODY_BYTES = 32 * 1024 * 1024
     private const val MAX_REDIRECTS = 3
     private const val DOH_CONNECT_TIMEOUT_MS = 3500
