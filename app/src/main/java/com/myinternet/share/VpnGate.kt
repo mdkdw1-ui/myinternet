@@ -263,20 +263,39 @@ object VpnGateSelector {
     }
 
     /**
+     * 한국(KR) 서버인지 판별한다 (v1.27).
+     * 국가 코드가 `KR` 이거나 국가명(countryLong)에 `korea` 가 포함되면(예: "Korea, Republic of")
+     * 한국 서버로 본다.
+     */
+    fun isKorean(server: VpnGateServer): Boolean =
+        server.countryShort.trim().equals("KR", ignoreCase = true) ||
+            server.countryLong.contains("korea", ignoreCase = true)
+
+    /** 목록에서 한국(KR) 서버를 모두 제외한다 (v1.27). */
+    fun filterOutKorea(servers: List<VpnGateServer>): List<VpnGateServer> =
+        servers.filterNot { isKorean(it) }
+
+    /**
      * "최근 50개 추출" — 지금 받은 VPNGate 목록에서 유효한 설정만 골라
      * VPNGate 신뢰 점수(Score) → 측정 속도(Speed) → 핑(Ping) 순으로 정렬한 뒤,
      * /16 대역 다양성([diversifyByPrefix16])을 적용해 상위 N개를 고른다 (v1.26).
+     *
+     * @param excludeKr true면 한국(KR) 서버를 먼저 걸러낸 뒤 상위 N개를 고른다 (v1.27).
      */
-    fun selectTop(servers: List<VpnGateServer>, limit: Int = DEFAULT_LIMIT): List<VpnGateServer> {
+    fun selectTop(
+        servers: List<VpnGateServer>,
+        limit: Int = DEFAULT_LIMIT,
+        excludeKr: Boolean = false
+    ): List<VpnGateServer> {
         if (limit <= 0) return emptyList()
-        val sorted = servers
-            .filter { it.ovpn.isValid && it.ovpn.primaryRemote != null }
-            .sortedWith(
-                compareByDescending<VpnGateServer> { it.score }
-                    .thenByDescending { it.speedBps }
-                    .thenBy { if (it.pingMs > 0) it.pingMs else Int.MAX_VALUE }
-                    .thenBy { it.ip }
-            )
+        val valid = servers.filter { it.ovpn.isValid && it.ovpn.primaryRemote != null }
+        val eligible = if (excludeKr) filterOutKorea(valid) else valid
+        val sorted = eligible.sortedWith(
+            compareByDescending<VpnGateServer> { it.score }
+                .thenByDescending { it.speedBps }
+                .thenBy { if (it.pingMs > 0) it.pingMs else Int.MAX_VALUE }
+                .thenBy { it.ip }
+        )
         return diversifyByPrefix16(sorted, limit) { prefix16(it.ip) }
     }
 }
@@ -309,7 +328,7 @@ object VpnGateClient {
     /** 활성 로컬 SOCKS5 프록시 후보(내장 Xray SOCKS-in). */
     val LOCAL_SOCKS_CANDIDATES = listOf("127.0.0.1" to EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
 
-    private const val USER_AGENT = "MyInternet/1.26 (Android)"
+    private const val USER_AGENT = "MyInternet/1.27 (Android)"
     private const val MAX_BODY_BYTES = 32 * 1024 * 1024
     private const val MAX_REDIRECTS = 3
     private const val DOH_CONNECT_TIMEOUT_MS = 3500
