@@ -12,8 +12,8 @@ android {
         applicationId = "com.myinternet.share"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.24"
+        versionCode = 8
+        versionName = "1.25"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

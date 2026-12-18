@@ -83,6 +83,30 @@ object OpenVpnProbe {
         return readFully(input, len)
     }
 
+    /**
+     * 프로브가 실제로 연결할 유효 주소 목록 (v1.25).
+     * `server.ip`(CSV 의 IPv4)를 최우선으로 하고, `remote.host` 의 해석 결과를 뒤에 붙인다.
+     * `::`(IPv6 미지정)·`0.0.0.0`·루프백·멀티캐스트·링크로컬은 [VpnGateClient.filterValidAddresses] 로 걸러낸다.
+     */
+    internal fun candidateAddresses(server: VpnGateServer, remoteHost: String): List<InetAddress> {
+        val collected = ArrayList<InetAddress>()
+        val preferred = server.ip.trim()
+        if (preferred.isNotEmpty()) {
+            try {
+                collected += InetAddress.getByName(preferred)
+            } catch (_: Throwable) {
+            }
+        }
+        val hostClean = remoteHost.trim().removePrefix("[").removeSuffix("]")
+        if (hostClean.isNotEmpty() && hostClean != preferred) {
+            try {
+                collected += InetAddress.getAllByName(hostClean).toList()
+            } catch (_: Throwable) {
+            }
+        }
+        return VpnGateClient.filterValidAddresses(collected)
+    }
+
     fun probe(server: VpnGateServer, timeoutMs: Int = DEFAULT_TIMEOUT_MS): ServerProbe {
         val remote = server.ovpn.primaryRemote
             ?: return ServerProbe(server, false, false, 0, server.ovpn.proto, "remote 없음")
@@ -91,45 +115,57 @@ object OpenVpnProbe {
     }
 
     private fun probeTcp(server: VpnGateServer, remote: OvpnRemote, timeoutMs: Int): ServerProbe {
-        val sock = Socket()
-        return try {
-            sock.tcpNoDelay = true
-            val t0 = System.nanoTime()
-            sock.connect(InetSocketAddress(remote.host, remote.port), timeoutMs)
-            val connectMs = (((System.nanoTime() - t0) / 1_000_000L).toInt()).coerceAtLeast(1)
-            sock.soTimeout = timeoutMs
-            val session = ByteArray(8).also { random.nextBytes(it) }
-            sock.getOutputStream().apply {
-                write(frameTcp(buildHardResetPacket(session)))
-                flush()
-            }
-            val reply = try {
-                readTcpPacket(sock.getInputStream())
-            } catch (_: SocketTimeoutException) {
-                null
-            }
-            val hs = reply != null && isHardResetServerReply(reply)
-            ServerProbe(
-                server = server,
-                reachable = true,
-                handshakeOk = hs,
-                latencyMs = connectMs,
-                proto = "tcp",
-                error = if (hs) "" else "OpenVPN 핸드셰이크 응답 없음"
-            )
-        } catch (t: Throwable) {
-            ServerProbe(server, false, false, 0, "tcp", t.message ?: t.javaClass.simpleName)
-        } finally {
-            try { sock.close() } catch (_: Throwable) {}
+        val targets = candidateAddresses(server, remote.host)
+        if (targets.isEmpty()) {
+            return ServerProbe(server, false, false, 0, "tcp", "유효한 서버 주소 없음 (${server.ip}/${remote.host})")
         }
+        var lastError = "연결 실패"
+        for (target in targets) {
+            val sock = Socket()
+            try {
+                sock.tcpNoDelay = true
+                val t0 = System.nanoTime()
+                sock.connect(InetSocketAddress(target, remote.port), timeoutMs)
+                val connectMs = (((System.nanoTime() - t0) / 1_000_000L).toInt()).coerceAtLeast(1)
+                sock.soTimeout = timeoutMs
+                val session = ByteArray(8).also { random.nextBytes(it) }
+                sock.getOutputStream().apply {
+                    write(frameTcp(buildHardResetPacket(session)))
+                    flush()
+                }
+                val reply = try {
+                    readTcpPacket(sock.getInputStream())
+                } catch (_: SocketTimeoutException) {
+                    null
+                }
+                val hs = reply != null && isHardResetServerReply(reply)
+                return ServerProbe(
+                    server = server,
+                    reachable = true,
+                    handshakeOk = hs,
+                    latencyMs = connectMs,
+                    proto = "tcp",
+                    error = if (hs) "" else "OpenVPN 핸드셰이크 응답 없음"
+                )
+            } catch (t: Throwable) {
+                lastError = t.message ?: t.javaClass.simpleName
+            } finally {
+                try { sock.close() } catch (_: Throwable) {}
+            }
+        }
+        return ServerProbe(server, false, false, 0, "tcp", lastError)
     }
 
     private fun probeUdp(server: VpnGateServer, remote: OvpnRemote, timeoutMs: Int): ServerProbe {
+        val targets = candidateAddresses(server, remote.host)
+        if (targets.isEmpty()) {
+            return ServerProbe(server, false, false, 0, "udp", "유효한 서버 주소 없음 (${server.ip}/${remote.host})")
+        }
         val sock = try { DatagramSocket() } catch (t: Throwable) {
             return ServerProbe(server, false, false, 0, "udp", t.message ?: "socket 오류")
         }
         return try {
-            sock.connect(InetAddress.getByName(remote.host), remote.port)
+            sock.connect(targets.first(), remote.port)
             sock.soTimeout = timeoutMs
             val session = ByteArray(8).also { random.nextBytes(it) }
             val packet = buildHardResetPacket(session)

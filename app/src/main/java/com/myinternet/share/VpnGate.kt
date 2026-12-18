@@ -1,10 +1,22 @@
 package com.myinternet.share
 
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.util.Base64
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
 
 /**
  * VPNGate 공식 API(https://www.vpngate.net/api/iphone/) 의 공개 OpenVPN 서버 목록.
@@ -207,27 +219,587 @@ object VpnGateClient {
         "https://www.vpngate.net/api/iphone/?format=csv"
     )
     const val CACHE_FILE = "vpngate_last.csv"
+    const val VPNGATE_HOST = "www.vpngate.net"
 
-    fun fetchCsv(urlText: String, connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 20000): String {
-        val conn = (URL(urlText).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "MyInternet/1.24 (Android)")
-            setRequestProperty("Accept", "text/plain,*/*")
+    /** DoH(JSON) A레코드 조회 순서 — Cloudflare → Google → AliDNS (v1.25). */
+    val DOH_ENDPOINTS = listOf(
+        "https://1.1.1.1/dns-query?name=www.vpngate.net&type=A",
+        "https://dns.google/resolve?name=www.vpngate.net&type=A",
+        "https://223.5.5.5/resolve?name=www.vpngate.net&type=A"
+    )
+
+    /**
+     * 최후 IPv4 폴백 풀 — 공식 VPNGate(츠쿠바대) 서버 IPv4.
+     * 시스템 DNS 가 `::`/`0.0.0.0` 을 주거나 DoH 까지 막힌 망에서도 붙도록 한다.
+     */
+    val FALLBACK_IPV4_POOL = listOf(
+        "130.158.75.35", "130.158.75.36", "130.158.75.38", "130.158.75.40",
+        "130.158.75.42", "130.158.75.44", "130.158.75.48"
+    )
+
+    /** 활성 로컬 SOCKS5 프록시 후보(내장 Xray SOCKS-in). */
+    val LOCAL_SOCKS_CANDIDATES = listOf("127.0.0.1" to EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
+
+    private const val USER_AGENT = "MyInternet/1.25 (Android)"
+    private const val MAX_BODY_BYTES = 32 * 1024 * 1024
+    private const val MAX_REDIRECTS = 3
+    private const val DOH_CONNECT_TIMEOUT_MS = 3500
+    private const val DOH_READ_TIMEOUT_MS = 7000
+
+    internal data class RawHttpResponse(
+        val statusCode: Int,
+        val headers: Map<String, String>,
+        val body: String
+    )
+
+    // ── 주소·응답 파싱 헬퍼 (순수 로직 · JVM 단위 테스트 대상) ──────────────
+
+    /**
+     * DNS 결과에서 `::`(IPv6 미지정), `0.0.0.0`, 루프백, 멀티캐스트, 링크로컬을 걸러내고
+     * IPv4 를 먼저, IPv6 를 뒤에 둔다. 같은 주소는 한 번만 남긴다.
+     */
+    internal fun filterValidAddresses(addresses: List<InetAddress>): List<InetAddress> {
+        val seen = HashSet<String>()
+        val usable = ArrayList<InetAddress>()
+        for (a in addresses) {
+            if (a.isAnyLocalAddress || a.isLoopbackAddress || a.isMulticastAddress || a.isLinkLocalAddress) continue
+            val host = a.hostAddress ?: continue
+            if (!seen.add(host)) continue
+            usable += a
         }
+        return usable.sortedBy { if (it is Inet4Address) 0 else 1 }
+    }
+
+    /** IPv4 리터럴인지 + 0.0.0.0/8·루프백·링크로컬·멀티캐스트·브로드캐스트가 아닌지. */
+    internal fun isValidIpv4(text: String): Boolean {
+        val b = Socks5Protocol.parseIpv4(text.trim()) ?: return false
+        val first = b[0].toInt() and 0xFF
+        val second = b[1].toInt() and 0xFF
+        if (first == 0 || first == 127 || first >= 224) return false
+        if (first == 169 && second == 254) return false
+        return true
+    }
+
+    /**
+     * DoH JSON 응답에서 A 레코드(type=1)의 IPv4 주소만 꺼낸다.
+     * Cloudflare(`Status`,`Answer`)·Google·AliDNS(`status`,`answers`) 표기를 모두 받는다.
+     * CNAME(type=5) 등 다른 타입과 무효 주소(`0.0.0.0`, `127.*`, `::`)는 버린다.
+     */
+    internal fun parseDohIpv4(json: String): List<String> {
+        val out = ArrayList<String>()
         try {
-            val code = conn.responseCode
+            val root = JSONObject(json)
+            val status = root.optInt("Status", root.optInt("status", 0))
+            if (status != 0) return emptyList()
+            val answers = root.optJSONArray("Answer") ?: root.optJSONArray("answers") ?: return emptyList()
+            for (i in 0 until answers.length()) {
+                val ans = answers.optJSONObject(i) ?: continue
+                val type = ans.optInt("type", ans.optInt("Type", -1))
+                if (type != 1) continue
+                val data = ans.optString("data", "").ifEmpty { ans.optString("Data", "") }.trim()
+                if (isValidIpv4(data)) out += data
+            }
+        } catch (_: Throwable) {
+        }
+        return out.distinct()
+    }
+
+    internal fun isIpLiteral(text: String): Boolean {
+        val clean = text.trim().removePrefix("[").removeSuffix("]")
+        if (Socks5Protocol.parseIpv4(clean) != null) return true
+        return Socks5Protocol.parseIpv6(clean) != null
+    }
+
+    internal fun resolveValidAddresses(host: String): List<InetAddress> {
+        return try {
+            filterValidAddresses(InetAddress.getAllByName(host).toList())
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun dohEndpointsFor(host: String): List<String> {
+        if (host.equals(VPNGATE_HOST, ignoreCase = true)) return DOH_ENDPOINTS
+        return listOf(
+            "https://1.1.1.1/dns-query?name=$host&type=A",
+            "https://dns.google/resolve?name=$host&type=A",
+            "https://223.5.5.5/resolve?name=$host&type=A"
+        )
+    }
+
+    private fun isVpnGateHost(host: String): Boolean =
+        host.equals(VPNGATE_HOST, ignoreCase = true) || host.endsWith(".vpngate.net", ignoreCase = true)
+
+    private fun errText(t: Throwable): String {
+        val m = t.message?.trim().orEmpty()
+        return (if (m.isEmpty()) t.javaClass.simpleName else m).take(140)
+    }
+
+    // ── HTTP/1.1 원문 처리 (chunked · Content-Length · EOF) ──────────────────
+
+    internal fun readChunkedBody(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val sizeLine = readAsciiLine(input, 1024) ?: throw IOException("chunk 크기 줄이 없습니다")
+            val sizeText = sizeLine.substringBefore(';').trim()
+            val size = sizeText.toIntOrNull(16) ?: throw IOException("chunk 크기를 해석할 수 없습니다")
+            if (size == 0) {
+                // 트레일러 헤더(있다면)를 빈 줄까지 소비한다.
+                while (true) {
+                    val trailer = readAsciiLine(input, 4096) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            if (size < 0 || total + size > MAX_BODY_BYTES) throw IOException("chunk 크기가 너무 큽니다")
+            val chunk = readFixed(input, size) ?: throw IOException("chunk 데이터가 짧습니다")
+            out.write(chunk)
+            total += size
+            readAsciiLine(input, 16) // 각 chunk 뒤 CRLF 소비
+        }
+        return out.toByteArray()
+    }
+
+    private fun readAsciiLine(input: InputStream, maxLen: Int): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') sb.setLength(sb.length - 1)
+                return sb.toString()
+            }
+            if (sb.length >= maxLen) throw IOException("HTTP 줄이 너무 깁니다")
+            sb.append(b.toChar())
+        }
+    }
+
+    private fun readFixed(input: InputStream, size: Int): ByteArray? {
+        if (size == 0) return ByteArray(0)
+        val buf = ByteArray(size)
+        var off = 0
+        while (off < size) {
+            val r = input.read(buf, off, size - off)
+            if (r < 0) return null
+            off += r
+        }
+        return buf
+    }
+
+    private fun readAllCapped(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            total += r
+            if (total > MAX_BODY_BYTES) throw IOException("HTTP 응답이 너무 큽니다")
+            out.write(buf, 0, r)
+        }
+        return out.toByteArray()
+    }
+
+    private fun readHeaderBlock(input: InputStream): ByteArray {
+        val buf = ByteArrayOutputStream()
+        var matched = 0
+        while (true) {
+            val b = input.read()
+            if (b < 0) break
+            buf.write(b)
+            when (matched) {
+                0 -> matched = if (b == '\r'.code) 1 else 0
+                1 -> matched = when (b) { '\n'.code -> 2; '\r'.code -> 1; else -> 0 }
+                2 -> matched = when (b) { '\r'.code -> 3; '\n'.code -> 2; else -> 0 }
+                else -> {
+                    if (b == '\n'.code) { matched = 4; break }
+                    matched = if (b == '\r'.code) 1 else 0
+                }
+            }
+            if (buf.size() > 64 * 1024) throw IOException("HTTP 헤더가 너무 큽니다")
+        }
+        if (matched < 4) throw IOException("HTTP 응답 헤더가 끝나지 않았습니다")
+        return buf.toByteArray()
+    }
+
+    internal fun readHttpResponse(input: InputStream): RawHttpResponse {
+        val headerText = String(readHeaderBlock(input), Charsets.ISO_8859_1)
+        val lines = headerText.split("\r\n")
+        val statusLine = lines.firstOrNull()?.trim().orEmpty()
+        val code = statusLine.split(' ').filter { it.isNotEmpty() }.getOrNull(1)?.toIntOrNull()
+            ?: throw IOException("HTTP 상태 줄 해석 실패: $statusLine")
+        val headers = LinkedHashMap<String, String>()
+        for (line in lines.drop(1)) {
+            if (line.isEmpty()) continue
+            val idx = line.indexOf(':')
+            if (idx <= 0) continue
+            val name = line.substring(0, idx).trim().lowercase()
+            val value = line.substring(idx + 1).trim()
+            headers[name] = if (headers.containsKey(name)) headers[name] + ", " + value else value
+        }
+        val te = headers["transfer-encoding"]?.lowercase().orEmpty()
+        val bodyBytes: ByteArray = when {
+            te.contains("chunked") -> readChunkedBody(input)
+            headers["content-length"]?.trim()?.toLongOrNull() != null -> {
+                val len = headers["content-length"]!!.trim().toLong()
+                if (len < 0 || len > MAX_BODY_BYTES) throw IOException("응답 크기 오류: $len")
+                readFixed(input, len.toInt()) ?: throw IOException("HTTP 본문이 짧습니다")
+            }
+            else -> readAllCapped(input)
+        }
+        return RawHttpResponse(code, headers, String(bodyBytes, Charsets.UTF_8))
+    }
+
+    private fun writeHttpRequest(
+        out: OutputStream,
+        host: String,
+        port: Int,
+        path: String,
+        extraHeaders: Map<String, String>
+    ) {
+        val merged = linkedMapOf(
+            "User-Agent" to USER_AGENT,
+            "Accept" to "text/plain,*/*",
+            "Accept-Encoding" to "identity",
+            "Connection" to "close"
+        )
+        for ((k, v) in extraHeaders) {
+            val existing = merged.keys.firstOrNull { it.equals(k, ignoreCase = true) }
+            if (existing != null) merged.remove(existing)
+            merged[k] = v
+        }
+        val hostHeader = when {
+            port == 443 || port == 80 -> host
+            host.contains(':') && !host.startsWith("[") -> "[$host]:$port"
+            else -> "$host:$port"
+        }
+        val requestPath = if (path.startsWith("/")) path else "/$path"
+        val sb = StringBuilder()
+        sb.append("GET ").append(requestPath).append(" HTTP/1.1\r\n")
+        sb.append("Host: ").append(hostHeader).append("\r\n")
+        for ((k, v) in merged) sb.append(k).append(": ").append(v).append("\r\n")
+        sb.append("\r\n")
+        out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
+
+    // ── TLS(SNI + 호스트 검증) · 평문 · SOCKS5 경유 ──────────────────────────
+
+    private fun exchangeTls(
+        raw: Socket,
+        host: String,
+        port: Int,
+        path: String,
+        readTimeoutMs: Int,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): RawHttpResponse {
+        val factory = HttpsURLConnection.getDefaultSSLSocketFactory()
+        val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
+        try {
+            ssl.useClientMode = true
+            ssl.soTimeout = readTimeoutMs
+            val params = ssl.sslParameters
+            if (!isIpLiteral(host)) {
+                params.serverNames = listOf(SNIHostName(host))
+            }
+            params.endpointIdentificationAlgorithm = "HTTPS"
+            ssl.sslParameters = params
+            ssl.startHandshake()
+            val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
+            if (!verifier.verify(host, ssl.session)) {
+                throw SSLPeerUnverifiedException("TLS 호스트 이름 검증 실패: $host")
+            }
+            writeHttpRequest(ssl.getOutputStream(), host, port, path, extraHeaders)
+            return readHttpResponse(BufferedInputStream(ssl.getInputStream()))
+        } finally {
+            try { ssl.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun exchangePlain(
+        raw: Socket,
+        host: String,
+        port: Int,
+        path: String,
+        readTimeoutMs: Int,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): RawHttpResponse {
+        raw.soTimeout = readTimeoutMs
+        writeHttpRequest(raw.getOutputStream(), host, port, path, extraHeaders)
+        return readHttpResponse(BufferedInputStream(raw.getInputStream()))
+    }
+
+    private fun requestDirect(
+        tls: Boolean,
+        host: String,
+        ip: String,
+        port: Int,
+        path: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): RawHttpResponse {
+        val addr = InetAddress.getByName(ip)
+        if (addr.isAnyLocalAddress || addr.isLoopbackAddress) throw IOException("무효 주소 $ip")
+        val sock = Socket()
+        try {
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(addr, port), connectTimeoutMs)
+            return if (tls) exchangeTls(sock, host, port, path, readTimeoutMs, extraHeaders)
+            else exchangePlain(sock, host, port, path, readTimeoutMs, extraHeaders)
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+        }
+    }
+
+    /** 로컬 SOCKS5 프록시에 CONNECT 요청을 보내 터널 소켓을 연다. */
+    internal fun openSocks5Connection(
+        socksHost: String,
+        socksPort: Int,
+        destHost: String,
+        destPort: Int,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): Socket {
+        val sock = Socket()
+        try {
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs.coerceAtLeast(500))
+            sock.soTimeout = readTimeoutMs
+            val out = sock.getOutputStream()
+            val inp = sock.getInputStream()
+            out.write(Socks5Protocol.greeting())
+            out.flush()
+            val greet = readFixed(inp, 2) ?: throw IOException("SOCKS5 인사 응답 없음")
+            if ((greet[0].toInt() and 0xFF) != Socks5Protocol.VERSION) throw IOException("SOCKS5 프록시가 아닙니다")
+            if ((greet[1].toInt() and 0xFF) != 0x00) throw IOException("SOCKS5 인증 방식 미지원(${greet[1].toInt() and 0xFF})")
+            out.write(Socks5Protocol.connectRequest(destHost, destPort))
+            out.flush()
+            val head = readFixed(inp, 4) ?: throw IOException("SOCKS5 응답 없음")
+            if ((head[0].toInt() and 0xFF) != Socks5Protocol.VERSION) throw IOException("SOCKS5 응답 형식 오류")
+            val rep = head[1].toInt() and 0xFF
+            if (rep != 0x00) throw IOException("SOCKS5 연결 실패: ${Socks5Protocol.describeReply(rep)}")
+            when (head[3].toInt() and 0xFF) {
+                Socks5Protocol.ATYP_IPV4 -> if (readFixed(inp, 4 + 2) == null) throw IOException("SOCKS5 응답이 짧습니다")
+                Socks5Protocol.ATYP_IPV6 -> if (readFixed(inp, 16 + 2) == null) throw IOException("SOCKS5 응답이 짧습니다")
+                Socks5Protocol.ATYP_DOMAIN -> {
+                    val len = (readFixed(inp, 1)?.get(0)?.toInt() ?: -1) and 0xFF
+                    if (len < 0 || readFixed(inp, len + 2) == null) throw IOException("SOCKS5 응답이 짧습니다")
+                }
+                else -> throw IOException("SOCKS5 주소 형식 오류")
+            }
+            return sock
+        } catch (t: Throwable) {
+            try { sock.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
+    private fun requestViaSocks(
+        socksHost: String,
+        socksPort: Int,
+        tls: Boolean,
+        tlsHost: String,
+        destHost: String,
+        port: Int,
+        path: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): RawHttpResponse {
+        val sock = openSocks5Connection(socksHost, socksPort, destHost, port, connectTimeoutMs, readTimeoutMs)
+        try {
+            return if (tls) exchangeTls(sock, tlsHost, port, path, readTimeoutMs)
+            else exchangePlain(sock, tlsHost, port, path, readTimeoutMs)
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun detectOpenLocalSocks(): List<Pair<String, Int>> {
+        val open = ArrayList<Pair<String, Int>>()
+        for ((h, p) in LOCAL_SOCKS_CANDIDATES) {
+            try {
+                val s = Socket()
+                try {
+                    s.connect(InetSocketAddress(h, p), 250)
+                } finally {
+                    try { s.close() } catch (_: Throwable) {}
+                }
+                open += h to p
+            } catch (_: Throwable) {
+            }
+        }
+        return open
+    }
+
+    // ── DoH(JSON) IPv4 조회 ────────────────────────────────────────────────
+
+    private fun resolveViaDoh(host: String, errors: MutableList<String>): List<String> {
+        val found = LinkedHashSet<String>()
+        for (endpoint in dohEndpointsFor(host)) {
+            val epUrl = try { URL(endpoint) } catch (_: Throwable) { continue }
+            val dohHost = epUrl.host ?: continue
+            val dohPort = if (epUrl.port > 0) epUrl.port else 443
+            val dohPath = buildString {
+                append(epUrl.path.ifEmpty { "/" })
+                if (epUrl.query != null) append('?').append(epUrl.query)
+            }
+            val headers = mapOf("Accept" to "application/dns-json")
+            try {
+                val resp: RawHttpResponse = if (isIpLiteral(dohHost)) {
+                    val ip = dohHost.removePrefix("[").removeSuffix("]")
+                    requestDirect(true, dohHost, ip, dohPort, dohPath, DOH_CONNECT_TIMEOUT_MS, DOH_READ_TIMEOUT_MS, headers)
+                } else {
+                    var response: RawHttpResponse? = null
+                    var lastError: Throwable? = null
+                    val ips = resolveValidAddresses(dohHost)
+                        .mapNotNull { it.hostAddress }
+                        .filter { isValidIpv4(it) }
+                        .ifEmpty { listOf("8.8.8.8", "8.8.4.4") }
+                    for (ip in ips) {
+                        try {
+                            response = requestDirect(true, dohHost, ip, dohPort, dohPath, DOH_CONNECT_TIMEOUT_MS, DOH_READ_TIMEOUT_MS, headers)
+                            break
+                        } catch (t: Throwable) {
+                            lastError = t
+                        }
+                    }
+                    response ?: throw (lastError ?: IOException("DoH 호스트 주소 없음"))
+                }
+                if (resp.statusCode !in 200..299) throw IOException("HTTP ${resp.statusCode}")
+                val ips = parseDohIpv4(resp.body)
+                if (ips.isEmpty()) throw IOException("A레코드 없음")
+                found.addAll(ips)
+                break
+            } catch (t: Throwable) {
+                errors += "DoH $dohHost: ${errText(t)}"
+            }
+        }
+        return found.toList()
+    }
+
+    // ── 공개 진입점 ────────────────────────────────────────────────────────
+
+    /**
+     * VPNGate 목록 CSV 를 받는다 (v1.25 다중 경로).
+     *  1) 시스템 DNS 의 유효 주소(IPv4 우선)로 직접 TLS(SNI + 호스트 검증)
+     *  2) 활성 로컬 SOCKS5(127.0.0.1:10808 등) 경유
+     *  3) DoH JSON A레코드 조회(1.1.1.1 → dns.google → 223.5.5.5) 후 IPv4 직접 연결
+     *  4) DoH IPv4 를 로컬 SOCKS5 경유로도 시도
+     *  5) 최후 폴백: 공식 VPNGate IPv4 풀
+     */
+    fun fetchCsv(urlText: String, connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 20000): String {
+        return fetchCsvInternal(urlText, connectTimeoutMs, readTimeoutMs, 0)
+    }
+
+    private fun fetchCsvInternal(
+        urlText: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        depth: Int
+    ): String {
+        val url = try { URL(urlText) } catch (_: Throwable) { throw IOException("URL 형식 오류: $urlText") }
+        val host = url.host ?: throw IOException("호스트 없음: $urlText")
+        val tls = url.protocol.equals("https", ignoreCase = true)
+        val port = if (url.port > 0) url.port else if (tls) 443 else 80
+        val path = buildString {
+            append(url.path.ifEmpty { "/" })
+            if (url.query != null) append('?').append(url.query)
+        }
+        val perConnect = connectTimeoutMs.coerceIn(1000, 4000)
+        val perRead = readTimeoutMs.coerceIn(2000, 12000)
+        val errors = ArrayList<String>()
+        val triedIps = LinkedHashSet<String>()
+        val triedSocksIp = HashSet<String>()
+
+        fun finish(resp: RawHttpResponse): String {
+            val code = resp.statusCode
+            if (code in 300..399) {
+                val location = resp.headers["location"]?.trim().orEmpty()
+                if (location.isNotEmpty() && depth < MAX_REDIRECTS) {
+                    val next = try { URL(url, location).toString() } catch (_: Throwable) { location }
+                    return fetchCsvInternal(next, connectTimeoutMs, readTimeoutMs, depth + 1)
+                }
+            }
             if (code !in 200..299) throw IOException("HTTP $code")
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val body = resp.body
             if (!body.contains("OpenVPN_ConfigData_Base64") && !body.contains("*vpn_servers")) {
                 throw IOException("VPNGate 응답 형식이 아닙니다")
             }
             return body
-        } finally {
-            conn.disconnect()
         }
+
+        // 1) 시스템 DNS → 유효 IPv4 우선 직접 TLS
+        val systemAddrs = resolveValidAddresses(host)
+        if (systemAddrs.isEmpty()) errors += "DNS($host) 유효 주소 없음"
+        for (addr in systemAddrs) {
+            val ip = addr.hostAddress ?: continue
+            if (!triedIps.add(ip)) continue
+            try {
+                return finish(requestDirect(tls, host, ip, port, path, perConnect, perRead))
+            } catch (t: Throwable) {
+                errors += "$ip: ${errText(t)}"
+            }
+        }
+
+        // 2) 로컬 SOCKS5 프록시(내장 Xray 등)가 실제로 열려 있으면 도메인으로 경유
+        val openSocks = detectOpenLocalSocks()
+        for ((sh, sp) in openSocks) {
+            try {
+                return finish(requestViaSocks(sh, sp, tls, host, host, port, path, perConnect, perRead.coerceAtMost(8000)))
+            } catch (t: Throwable) {
+                errors += "SOCKS $sh:$sp($host): ${errText(t)}"
+            }
+        }
+
+        // 3) DoH JSON A레코드 조회 → IPv4 직접 연결
+        val dohIps = resolveViaDoh(host, errors)
+        for (ip in dohIps) {
+            if (!triedIps.add(ip)) continue
+            try {
+                return finish(requestDirect(tls, host, ip, port, path, perConnect, perRead))
+            } catch (t: Throwable) {
+                errors += "DoH-IP $ip: ${errText(t)}"
+            }
+        }
+
+        // 4) DoH 로 찾은 IPv4 를 로컬 SOCKS5 경유로도 시도 (프록시쪽 DNS 가 막혔을 때)
+        for ((sh, sp) in openSocks) {
+            for (ip in dohIps) {
+                if (!triedSocksIp.add("$sh:$sp|$ip")) continue
+                try {
+                    return finish(requestViaSocks(sh, sp, tls, host, ip, port, path, perConnect, perRead.coerceAtMost(8000)))
+                } catch (t: Throwable) {
+                    errors += "SOCKS $sh:$sp($ip): ${errText(t)}"
+                }
+            }
+        }
+
+        // 5) 최후 IPv4 폴백 풀 (공식 VPNGate 츠쿠바대)
+        if (isVpnGateHost(host)) {
+            val fallbackConnect = perConnect.coerceAtMost(2500)
+            for (ip in FALLBACK_IPV4_POOL) {
+                if (triedIps.add(ip)) {
+                    try {
+                        return finish(requestDirect(tls, host, ip, port, path, fallbackConnect, perRead))
+                    } catch (t: Throwable) {
+                        errors += "폴백 $ip: ${errText(t)}"
+                    }
+                }
+                for ((sh, sp) in openSocks) {
+                    if (!triedSocksIp.add("$sh:$sp|$ip")) continue
+                    try {
+                        return finish(requestViaSocks(sh, sp, tls, host, ip, port, path, fallbackConnect, perRead.coerceAtMost(8000)))
+                    } catch (t: Throwable) {
+                        errors += "SOCKS폴백 $sh:$sp($ip): ${errText(t)}"
+                    }
+                }
+            }
+        }
+
+        val summary = errors.distinct().take(10).joinToString("; ")
+        throw IOException(if (summary.isEmpty()) "네트워크 경로 없음" else summary)
     }
 
     /**

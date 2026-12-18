@@ -370,9 +370,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.24"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.25"
         } catch (_: Throwable) {
-            "1.24"
+            "1.25"
         }
     }
 
