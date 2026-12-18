@@ -241,15 +241,19 @@ object OpenVpnProbe {
     /**
      * 연결 가능하고 빠른 서버만 남긴다.
      * 우선순위: 핸드셰이크 확인 > (핸드셰이크가 하나도 없을 때만) TCP 연결 성공 > 점수(속도·업타임·핑·VPNGate 점수) > 지연.
+     * v1.26: 점수만으로 줄 세우면 같은 /16 대역(예: 219.100.37.*)이 상위를 독점하므로,
+     *        정렬 후 [VpnGateSelector.diversifyByPrefix16] 로 서로 다른 /16 대역을 앞순위에 골고루 배치한다.
      */
     fun rankUsable(probes: List<ServerProbe>): List<ServerProbe> {
         val handshaked = probes.filter { it.handshakeOk }
         val pool = if (handshaked.isNotEmpty()) handshaked else probes.filter { it.reachable }
-        return pool.sortedWith(
+        val sorted = pool.sortedWith(
             compareByDescending<ServerProbe> { it.handshakeOk }
                 .thenByDescending { scoreOf(it) }
                 .thenBy { it.latencyMs }
+                .thenBy { it.server.ip }
         )
+        return VpnGateSelector.diversifyByPrefix16(sorted) { VpnGateSelector.prefix16(it.server.ip) }
     }
 
     /**

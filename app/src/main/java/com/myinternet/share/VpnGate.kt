@@ -194,13 +194,82 @@ object VpnGateCsvParser {
 object VpnGateSelector {
     const val DEFAULT_LIMIT = 50
 
+    /** 같은 /16 대역에서 앞순위에 먼저 배치할 최대 개수 (v1.26). */
+    const val MAX_PER_PREFIX16 = 2
+
+    /**
+     * IPv4 주소의 /16 대역 키("a.b")를 돌려준다.
+     * 예: 219.100.37.12 → "219.100". IPv4 리터럴이 아니면 정규화한 주소 문자열 자체를 키로 쓴다.
+     */
+    fun prefix16(ip: String): String {
+        val clean = ip.trim()
+        val b = Socks5Protocol.parseIpv4(clean) ?: return clean.lowercase()
+        return "${b[0].toInt() and 0xFF}.${b[1].toInt() and 0xFF}"
+    }
+
+    /**
+     * 이미 선호 순서로 정렬된 목록을 /16 대역 다양성 기준으로 재배치한다 (v1.26).
+     *
+     *  1라운드: 각 /16 대역에서 1개씩 (선호 순서대로 → 서로 다른 대역이 먼저)
+     *  2라운드: 각 /16 대역에서 두 번째 1개씩 (최대 [MAX_PER_PREFIX16]개)
+     *  3라운드: 남은 자리는 원래 선호 순서대로 채운다.
+     *
+     * 이렇게 하면 일본 츠쿠바대 공용 대역(219.100.37.*)처럼 한 /16 에 몰린 서버가
+     * 상위권을 독점하지 못하고, 여러 대역·국가 서버가 골고루 앞순위에 오른다.
+     */
+    fun <T> diversifyByPrefix16(
+        ranked: List<T>,
+        limit: Int = ranked.size,
+        prefixOf: (T) -> String
+    ): List<T> {
+        if (limit <= 0 || ranked.isEmpty()) return emptyList()
+        val out = ArrayList<T>(minOf(limit, ranked.size))
+        val selected = BooleanArray(ranked.size)
+        val used = HashMap<String, Int>()
+
+        // 1라운드: 대역마다 첫 1개
+        for (i in ranked.indices) {
+            if (out.size >= limit) break
+            val p = prefixOf(ranked[i])
+            if (used.getOrDefault(p, 0) == 0) {
+                selected[i] = true
+                used[p] = 1
+                out += ranked[i]
+            }
+        }
+        // 2라운드 이후: 대역마다 두 번째까지
+        for (round in 2..MAX_PER_PREFIX16) {
+            if (out.size >= limit) break
+            for (i in ranked.indices) {
+                if (out.size >= limit) break
+                if (selected[i]) continue
+                val p = prefixOf(ranked[i])
+                if (used.getOrDefault(p, 0) == round - 1) {
+                    selected[i] = true
+                    used[p] = round
+                    out += ranked[i]
+                }
+            }
+        }
+        // 남은 자리는 원래 선호 순서대로
+        for (i in ranked.indices) {
+            if (out.size >= limit) break
+            if (!selected[i]) {
+                selected[i] = true
+                out += ranked[i]
+            }
+        }
+        return out
+    }
+
     /**
      * "최근 50개 추출" — 지금 받은 VPNGate 목록에서 유효한 설정만 골라
-     * VPNGate 신뢰 점수(Score) → 측정 속도(Speed) → 핑(Ping) 순으로 상위 N개를 고른다.
+     * VPNGate 신뢰 점수(Score) → 측정 속도(Speed) → 핑(Ping) 순으로 정렬한 뒤,
+     * /16 대역 다양성([diversifyByPrefix16])을 적용해 상위 N개를 고른다 (v1.26).
      */
     fun selectTop(servers: List<VpnGateServer>, limit: Int = DEFAULT_LIMIT): List<VpnGateServer> {
         if (limit <= 0) return emptyList()
-        return servers
+        val sorted = servers
             .filter { it.ovpn.isValid && it.ovpn.primaryRemote != null }
             .sortedWith(
                 compareByDescending<VpnGateServer> { it.score }
@@ -208,7 +277,7 @@ object VpnGateSelector {
                     .thenBy { if (it.pingMs > 0) it.pingMs else Int.MAX_VALUE }
                     .thenBy { it.ip }
             )
-            .take(limit)
+        return diversifyByPrefix16(sorted, limit) { prefix16(it.ip) }
     }
 }
 
@@ -240,7 +309,7 @@ object VpnGateClient {
     /** 활성 로컬 SOCKS5 프록시 후보(내장 Xray SOCKS-in). */
     val LOCAL_SOCKS_CANDIDATES = listOf("127.0.0.1" to EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
 
-    private const val USER_AGENT = "MyInternet/1.25 (Android)"
+    private const val USER_AGENT = "MyInternet/1.26 (Android)"
     private const val MAX_BODY_BYTES = 32 * 1024 * 1024
     private const val MAX_REDIRECTS = 3
     private const val DOH_CONNECT_TIMEOUT_MS = 3500

@@ -47,6 +47,10 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
         private set
 
     @Volatile private var connectStartedAtMs: Long = 0L
+    @Volatile private var lastLoggedLevel: ConnectionStatus? = null
+    @Volatile private var lastLoggedRawState: String = ""
+    @Volatile private var lastLoggedMessage: String = ""
+    @Volatile private var disconnectSeq: Int = 0
     @Volatile private var initialized = false
     private var appContext: Context? = null
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -103,10 +107,14 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
 
     private fun setState(newState: State) {
         if (state == newState) return
+        val prev = state
         state = newState
         if (newState == State.CONNECTED) {
             mainHandler.removeCallbacks(connectTimeoutRunnable)
         }
+        val detail = statusDetail.trim()
+        val line = "상태 전이: $prev → $newState" + (if (detail.isNotEmpty()) " ($detail)" else "")
+        if (newState == State.FAILED) AppLog.e("openvpn", line) else AppLog.i("openvpn", line)
         if (newState == State.IDLE) {
             activeLabel = ""
             connectedAtMs = 0L
@@ -180,6 +188,8 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
 
             activeLabel = "${server.country} · ${server.ip}"
             prefs().edit().putString(prefLabel, activeLabel).apply()
+            // 새 연결을 시작하면 이전 disconnect() 가 예약한 강제 정리(2.6초)를 무효화한다.
+            disconnectSeq++
             state = State.CONNECTING
             notifyState()
 
@@ -252,8 +262,10 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
             return
         }
         // 엔진이 상태를 보내지 않고 남아 있는 경우를 대비한 강제 정리.
+        // (그 사이 새 연결이 시작되면 disconnectSeq 가 바뀌어 이 정리는 건너뛴다.)
+        val seq = ++disconnectSeq
         mainHandler.postDelayed({
-            if (state != State.IDLE) {
+            if (seq == disconnectSeq && state != State.IDLE) {
                 try {
                     ctx.stopService(Intent(ctx, OpenVPNService::class.java))
                 } catch (_: Throwable) {
@@ -290,7 +302,39 @@ object OpenVpnController : VpnStatus.StateListener, VpnStatus.ByteCountListener 
         intent: Intent?
     ) {
         val msg = logmessage?.trim().orEmpty()
+        val rawState = newState?.trim().orEmpty()
         if (msg.isNotEmpty()) statusDetail = msg
+
+        // v1.26: 엔진 콜백 상태를 AppLog 에 명확히 남긴다(CONNECTED / AUTH_FAILED / EXITING·NOPROCESS / 주요 에러).
+        val changed = level != lastLoggedLevel || rawState != lastLoggedRawState
+        if (changed) {
+            lastLoggedLevel = level
+            lastLoggedRawState = rawState
+            lastLoggedMessage = msg
+            val detail = buildString {
+                append("state=").append(rawState.ifEmpty { "?" })
+                append(" level=").append(level?.name ?: "null")
+                if (msg.isNotEmpty()) append(" msg=").append(msg.take(160))
+            }
+            when (level) {
+                ConnectionStatus.LEVEL_CONNECTED -> AppLog.i("openvpn", "CONNECTED — $detail")
+                ConnectionStatus.LEVEL_AUTH_FAILED -> AppLog.e("openvpn", "AUTH_FAILED — $detail")
+                ConnectionStatus.LEVEL_NONETWORK -> AppLog.e("openvpn", "NONETWORK — $detail")
+                ConnectionStatus.LEVEL_NOTCONNECTED -> AppLog.i("openvpn", "EXITING/NOPROCESS(NOTCONNECTED) — $detail")
+                ConnectionStatus.LEVEL_START -> AppLog.i("openvpn", "START — $detail")
+                ConnectionStatus.LEVEL_CONNECTING_SERVER_REPLIED -> AppLog.i("openvpn", "CONNECTING_SERVER_REPLIED — $detail")
+                ConnectionStatus.LEVEL_CONNECTING_NO_SERVER_REPLY_YET -> AppLog.i("openvpn", "CONNECTING_NO_SERVER_REPLY_YET — $detail")
+                ConnectionStatus.LEVEL_VPNPAUSED -> AppLog.i("openvpn", "VPNPAUSED — $detail")
+                ConnectionStatus.LEVEL_WAITING_FOR_USER_INPUT -> AppLog.e("openvpn", "WAITING_FOR_USER_INPUT — $detail")
+                else -> AppLog.i("openvpn", "STATE — $detail")
+            }
+        } else if (msg.isNotEmpty() && msg != lastLoggedMessage) {
+            lastLoggedMessage = msg
+            val isExit = rawState.equals("EXITING", true) || rawState.equals("NOPROCESS", true)
+            if (isExit) AppLog.i("openvpn", "EXITING/NOPROCESS — state=$rawState msg=${msg.take(160)}")
+            else AppLog.i("openvpn", "상세(state=$rawState level=${level?.name ?: "null"}): ${msg.take(160)}")
+        }
+
         when (level) {
             ConnectionStatus.LEVEL_CONNECTED -> {
                 lastError = ""
