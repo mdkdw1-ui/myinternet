@@ -2344,8 +2344,8 @@ class MainActivity : Activity() {
         if (XrayService.running || XrayService.starting || XrayService.transitioning) {
             stopEmbeddedXrayServiceInternal(silent = true)
         }
-        if (OpenVpnController.state == OpenVpnController.State.CONNECTED ||
-            OpenVpnController.state == OpenVpnController.State.CONNECTING) {
+        if (OpenVpnController.state != OpenVpnController.State.IDLE || OpenVpnController.isActive()) {
+            // 이전 임시 OpenVPN(연결/연결 중/끊는 중/실패 정리)을 먼저 비운 뒤 새 서버로 연결한다.
             OpenVpnController.disconnect(this)
         }
         uiHandler.removeCallbacks(timeoutRunnable)
