@@ -59,6 +59,24 @@ object SpeedFormat {
         else -> LatencyQuality.BAD
     }
 
+    /**
+     * v1.29: 임시 OpenVPN 후보의 체감 속도 등급 (빠름 / 보통 / 느림).
+     * 지연시간(latencyMs)과 VPNGate 회선 측정 속도(speedMbps)를 함께 본다.
+     *  - 빠름: latencyMs <= 120 && speedMbps >= 20
+     *  - 느림: latencyMs > 300 || (speedMbps > 0 && speedMbps < 5)
+     *  - 그 외: 보통
+     * latencyMs <= 0(측정 전)은 빠름 조건에 들지 않으므로 보통(속도가 5Mbps 미만이면 느림)으로 본다.
+     * speedMbps <= 0(측정값 없음)은 속도 조건을 적용하지 않는다.
+     */
+    fun vpnSpeedGrade(latencyMs: Int, speedMbps: Double): VpnSpeedGrade {
+        val speed = if (speedMbps.isFinite() && speedMbps > 0.0) speedMbps else 0.0
+        return when {
+            latencyMs > 300 || (speed > 0.0 && speed < 5.0) -> VpnSpeedGrade.SLOW
+            latencyMs in 1..120 && speed >= 20.0 -> VpnSpeedGrade.FAST
+            else -> VpnSpeedGrade.NORMAL
+        }
+    }
+
     private fun trim(d: Double): String {
         val text = if (d >= 100.0) {
             String.format(Locale.US, "%.0f", d)
@@ -68,6 +86,16 @@ object SpeedFormat {
         // "3.0" -> "3" (소수점이 의미 없을 때만)
         return if (text.endsWith(".0")) text.dropLast(2) else text
     }
+}
+
+/**
+ * v1.29: 임시 OpenVPN 후보 속도 등급.
+ * 선언 순서(FAST → NORMAL → SLOW)가 곧 체크 우선순위다.
+ */
+enum class VpnSpeedGrade(val label: String, val colorHex: String) {
+    FAST("빠름", "#2E7D32"),
+    NORMAL("보통", "#EF6C00"),
+    SLOW("느림", "#C62828")
 }
 
 enum class LatencyQuality(val label: String, val colorHex: String) {

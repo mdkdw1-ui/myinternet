@@ -376,11 +376,14 @@ object VpnGateSelector {
 
     /**
      * "최근 50개 추출" — 지금 받은 VPNGate 목록에서 유효한 설정만 골라
-     * VPNGate 신뢰 점수(Score) → 측정 속도(Speed) → 핑(Ping) 순으로 정렬한 뒤,
+     * VPNGate 측정 속도(Speed) → 핑(Ping) → 점수(Score) 순으로 정렬한 뒤,
      * /16 대역 다양성([diversifyByPrefix16])을 적용해 상위 N개를 고른다 (v1.26).
      *
      * v1.28: 기본 상한을 150개로 늘리고, preferUs=true면
      * US → 비주류 국가(국가별 라운드로빈) → JP(공용 대역은 맨 뒤) 순으로 배치한다.
+     * v1.29: 기본 정렬을 점수(Score) 우선에서 **측정 속도(Speed) 우선**으로 바꿔,
+     * 150개 후보에 느린 서버가 앞을 차지하지 않게 한다. preferUs=true여도 그 안에서
+     * 미국(US) 서버를 속도 빠른 순으로 먼저 담는다(체크 순서는 프로브 후 rankUsable의 속도순).
      *
      * @param excludeKr true면 한국(KR) 서버를 먼저 걸러낸 뒤 상위 N개를 고른다 (v1.27).
      * @param preferUs true면 미국(US) 서버를 최우선, 일본(JP)을 후순위로 배치한다 (v1.28).
@@ -395,9 +398,9 @@ object VpnGateSelector {
         val valid = servers.filter { it.ovpn.isValid && it.ovpn.primaryRemote != null }
         val eligible = if (excludeKr) filterOutKorea(valid) else valid
         val sorted = eligible.sortedWith(
-            compareByDescending<VpnGateServer> { it.score }
-                .thenByDescending { it.speedBps }
+            compareByDescending<VpnGateServer> { it.speedBps }
                 .thenBy { if (it.pingMs > 0) it.pingMs else Int.MAX_VALUE }
+                .thenByDescending { it.score }
                 .thenBy { it.ip }
         )
         if (preferUs) return prioritizeUsFirst(sorted, limit) { it }
@@ -433,7 +436,7 @@ object VpnGateClient {
     /** 활성 로컬 SOCKS5 프록시 후보(내장 Xray SOCKS-in). */
     val LOCAL_SOCKS_CANDIDATES = listOf("127.0.0.1" to EmbeddedXrayManager.DEFAULT_SOCKS_PORT)
 
-    private const val USER_AGENT = "MyInternet/1.28 (Android)"
+    private const val USER_AGENT = "MyInternet/1.29 (Android)"
     private const val MAX_BODY_BYTES = 32 * 1024 * 1024
     private const val MAX_REDIRECTS = 3
     private const val DOH_CONNECT_TIMEOUT_MS = 3500

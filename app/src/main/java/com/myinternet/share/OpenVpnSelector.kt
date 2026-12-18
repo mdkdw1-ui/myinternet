@@ -239,21 +239,52 @@ object OpenVpnProbe {
     }
 
     /**
-     * 연결 가능하고 빠른 서버만 남긴다.
-     * 우선순위: 핸드셰이크 확인 > (핸드셰이크가 하나도 없을 때만) TCP 연결 성공 > 점수(속도·업타임·핑·VPNGate 점수) > 지연.
-     * v1.26: 점수만으로 줄 세우면 같은 /16 대역(예: 219.100.37.*)이 상위를 독점하므로,
-     *        정렬 후 [VpnGateSelector.diversifyByPrefix16] 로 서로 다른 /16 대역을 앞순위에 골고루 배치한다.
+     * 연결 가능한 서버만 남기고 **속도 빠른 순**으로 정렬한다 (v1.29).
+     *
+     * 1) 핸드셰이크 확인(handshakeOk) 서버가 하나라도 있으면 그들만, 없으면 TCP 연결 성공(reachable)만 쓴다.
+     * 2) 속도 등급(빠름 → 보통 → 느림, [SpeedFormat.vpnSpeedGrade]) 순으로 묶는다.
+     *    예전처럼 scoreOf(점수·업타임·VPNGate Score)로 줄 세우면 400ms 느린 서버가 40ms 빠른 서버보다
+     *    앞에 오곤 했다. 이제 속도/지연시간이 최우선 기준이다.
+     * 3) 같은 등급 안에서는 [speedScoreOf] 내림차순 → 지연시간 오름차순 → IP 순.
+     * 4) 같은 등급 안에서만 [VpnGateSelector.diversifyByPrefix16] 로 서로 다른 /16 대역을 골고루
+     *    배치한다(느림 등급 서버가 대역 다양성 때문에 빠름 등급 앞으로 올라오지 않는다).
      */
     fun rankUsable(probes: List<ServerProbe>): List<ServerProbe> {
         val handshaked = probes.filter { it.handshakeOk }
         val pool = if (handshaked.isNotEmpty()) handshaked else probes.filter { it.reachable }
+        if (pool.isEmpty()) return emptyList()
         val sorted = pool.sortedWith(
-            compareByDescending<ServerProbe> { it.handshakeOk }
-                .thenByDescending { scoreOf(it) }
+            compareBy<ServerProbe> { speedGradeOf(it).ordinal }
+                .thenByDescending { it.handshakeOk }
+                .thenByDescending { speedScoreOf(it) }
                 .thenBy { it.latencyMs }
                 .thenBy { it.server.ip }
         )
-        return VpnGateSelector.diversifyByPrefix16(sorted) { VpnGateSelector.prefix16(it.server.ip) }
+        val out = ArrayList<ServerProbe>(sorted.size)
+        for (grade in VpnSpeedGrade.values()) {
+            val tier = sorted.filter { speedGradeOf(it) == grade }
+            if (tier.isNotEmpty()) {
+                out += VpnGateSelector.diversifyByPrefix16(tier) { VpnGateSelector.prefix16(it.server.ip) }
+            }
+        }
+        return out
+    }
+
+    /** v1.29: 프로브 결과의 속도 등급 (빠름 / 보통 / 느림). */
+    fun speedGradeOf(p: ServerProbe): VpnSpeedGrade =
+        SpeedFormat.vpnSpeedGrade(p.latencyMs, p.server.speedMbps)
+
+    /**
+     * v1.29: 같은 등급 안에서 체감 속도를 견주는 종합 점수.
+     * 지연 응답 가점(100000 / ms) + VPNGate 회선 속도 가점(Mbps × 10).
+     * 예: 40ms → 2500, 120ms → 833, 200ms → 500 / 100Mbps → 1000, 20Mbps → 200.
+     * 등급(빠름/보통/느림)이 1차 기준이므로 이 점수로 다른 등급을 넘지 못한다.
+     */
+    fun speedScoreOf(p: ServerProbe): Double {
+        if (!p.reachable && !p.handshakeOk) return 0.0
+        val latency = p.latencyMs.coerceAtLeast(1).toDouble()
+        val speed = p.server.speedMbps.coerceAtLeast(0.0)
+        return 100_000.0 / latency + speed * 10.0
     }
 
     /**

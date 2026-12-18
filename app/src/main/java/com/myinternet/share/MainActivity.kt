@@ -384,9 +384,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.28"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.29"
         } catch (_: Throwable) {
-            "1.28"
+            "1.29"
         }
     }
 
@@ -836,6 +836,11 @@ class MainActivity : Activity() {
             tvSession.text = buildString {
                 append("임시 OpenVPN · ")
                 append(OpenVpnController.activeLabel.ifEmpty { "연결됨" })
+                val activeProbe = tempActiveProbe()
+                if (activeProbe != null) {
+                    append(" · ")
+                    append(OpenVpnProbe.speedGradeOf(activeProbe).label)
+                }
                 if (uptime > 0L) {
                     append(" · ")
                     append(SpeedFormat.duration(uptime))
@@ -2167,14 +2172,38 @@ class MainActivity : Activity() {
     }
 
     /**
-     * v1.28: 프로브로 추린 기본 후보(tempCandidates, 품질순·/16 다양성)에
-     * 사용자의 '미국(US) 우선' 설정을 적용한 시도 순서를 돌려준다.
-     * 토글을 바꾸면 다시 프로브하지 않고도 다음 후보 선택부터 바로 반영된다.
+     * v1.29: 시도 순서는 [tempCandidates] 그대로 — [OpenVpnProbe.rankUsable]이 속도 빠른 순
+     * (빠름 → 보통 → 느림, 같은 등급 안에서는 지연이 짧고 회선 속도가 빠른 순)으로 정렬해 둔다.
+     * v1.28의 '미국 우선' 설정은 후보 150개를 뽑을 때(selectTop)만 쓰고, 검증 후 체크 순서는 바꾸지 않는다.
      */
-    private fun preferredCandidates(): List<ServerProbe> {
-        val base = tempCandidates
-        if (base.isEmpty()) return base
-        return if (loadTempPreferUs()) VpnGateSelector.prioritizeUsFirst(base) { it.server } else base
+    private fun preferredCandidates(): List<ServerProbe> = tempCandidates
+
+    /** v1.29: 후보의 국가 표기 — 국가 코드(US 등), 없으면 국가명. */
+    private fun tempCountryLabel(p: ServerProbe): String =
+        p.server.countryShort.ifBlank { p.server.country }
+
+    /** v1.29: 후보 요약 한 줄 — 예: "US · 45ms · 빠름". */
+    private fun tempProbeSummary(p: ServerProbe): String =
+        "${tempCountryLabel(p)} · ${p.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(p).label}"
+
+    /** v1.29: 후보 상세 한 줄 — 예: "US · UDP · 45ms · 빠름 · 120 Mbps". */
+    private fun tempProbeDetail(p: ServerProbe): String {
+        val mbps = String.format(java.util.Locale.US, "%.0f Mbps", p.server.speedMbps)
+        return "${tempCountryLabel(p)} · ${p.proto.uppercase()} · ${p.latencyMs}ms · " +
+            "${OpenVpnProbe.speedGradeOf(p).label} · $mbps"
+    }
+
+    /** v1.29: 지금 연결된(또는 연결 시도 중인) 서버의 프로브 결과. 후보에 없으면 null. */
+    private fun tempActiveProbe(): ServerProbe? {
+        val ip = tempCurrentServerIp
+        if (ip.isNotEmpty()) {
+            tempCandidates.firstOrNull { it.server.ip == ip }?.let { return it }
+        }
+        val label = OpenVpnController.activeLabel
+        if (label.isNotEmpty()) {
+            return tempCandidates.firstOrNull { label.contains(it.server.ip) }
+        }
+        return null
     }
 
     /** 화면 입력란의 "열림 확인할 주소" (비어 있으면 사이트 확인을 건넌다). */
@@ -2200,8 +2229,8 @@ class MainActivity : Activity() {
         val desc = UiKit.text(
             this,
             "Cloudflare 'Sorry, you have been blocked' 등으로 내장 우회가 막힐 때만 쓰는 임시 통로입니다.\n" +
-                "최신 공개 OpenVPN 목록에서 최대 150개를 뽑아(같은 /16 대역·한 나라가 독점하지 않게 다양하게, 한국 서버 제외 토글이 켜져 있으면 KR 서버 제외, 미국 우선 토글이 켜져 있으면 US → 그 외 나라 → JP 순) 연결·속도를 병렬로 검증하고, " +
-                "확인 주소가 실제로 열리는 서버가 나올 때까지 차단/실패한 서버를 건너뛰며 자동으로 다음 후보(최대 25개)를 시도합니다.",
+                "최신 공개 OpenVPN 목록에서 최대 150개를 뽑아(같은 /16 대역·한 나라가 독점하지 않게 다양하게, 한국 서버 제외 토글이 켜져 있으면 KR 서버 제외, 미국 우선 토글이 켜져 있으면 상위 후보 추출 때 US 서버를 먼저 포함) 연결·속도를 병렬로 검증하고, " +
+                "검증 결과는 속도 빠른 순(빠름 → 보통 → 느림, 같은 등급 안에서는 지연이 짧고 회선 속도가 빠른 순)으로 정렬해 확인 주소가 실제로 열리는 서버가 나올 때까지 자동으로 다음 후보(최대 25개)를 시도합니다.",
             11f, UiKit.INK_DIM
         ).apply { setPadding(0, UiKit.dp(this@MainActivity, 6f), 0, UiKit.dp(this@MainActivity, 8f)) }
 
@@ -2279,7 +2308,7 @@ class MainActivity : Activity() {
         swTempPreferUs = preferUsSwitch
         val preferUsDesc = UiKit.text(
             this,
-            "켜면 미국(US) 서버를 먼저, 그다음 한국·일본을 뺀 여러 나라를 번갈아(국가별 라운드로빈), 일본(JP)은 맨 뒤로 시도합니다. 일본 219.100.* 같은 유명 공용 대역은 그보다도 더 뒤로 밀립니다.",
+            "켜면 상위 150개 후보를 뽑을 때 미국(US) 서버를 먼저 담습니다(그 안에서도 VPNGate 측정 속도가 빠른 순). 실제 연결·열림 체크는 어느 나라든 속도 빠른 순서로 진행합니다.",
             10f, UiKit.INK_FAINT
         ).apply {
             setPadding(UiKit.dp(this@MainActivity, 2f), UiKit.dp(this@MainActivity, 2f), 0, 0)
@@ -2389,13 +2418,13 @@ class MainActivity : Activity() {
         if (!tempAutoRunning.get()) syncTempOpenVpnCard()
     }
 
-    /** v1.28: 미국(US) 우선 토글 변경 시 안내한다. 후보 순서는 [preferredCandidates]가 즉시 반영한다. */
+    /** v1.28: 미국(US) 우선 토글 변경 시 안내한다. 이 설정은 상위 후보 추출(selectTop)에만 쓰이고 체크 순서는 항상 속도순이다 (v1.29). */
     private fun onTempPreferUsChanged(preferUs: Boolean) {
         AppLog.i("openvpn", "미국(US) 우선 토글=${if (preferUs) "ON" else "OFF"}")
         val msg = if (preferUs) {
-            "미국(US) 우선 ON — 미국 → 그 외 나라(라운드로빈) → 일본 순으로 시도합니다"
+            "미국(US) 우선 ON — 상위 후보 추출 때 미국 서버를 먼저 담습니다(체크는 속도순)"
         } else {
-            "미국(US) 우선 OFF — 점수순 대역 다양성 순서로 시도합니다"
+            "미국(US) 우선 OFF — 전체 국가에서 속도순으로 상위 후보를 뽑습니다(체크는 속도순)"
         }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         if (!tempAutoRunning.get()) syncTempOpenVpnCard()
@@ -2435,7 +2464,15 @@ class MainActivity : Activity() {
                 color = if (tempCheckBlocked) UiKit.FAIL else UiKit.WARN
             }
             st == OpenVpnController.State.CONNECTED -> {
-                val base = "● 임시 OpenVPN 연결됨 · ${OpenVpnController.activeLabel.ifEmpty { "서버" }}"
+                // v1.29: 연결 완료 배너 — 예: "● 임시 OpenVPN 연결됨 · US · 45ms · 빠름 · 120 Mbps (45.1.1.1)"
+                val active = tempActiveProbe()
+                val base = if (active != null) {
+                    val mbps = String.format(java.util.Locale.US, "%.0f Mbps", active.server.speedMbps)
+                    "● 임시 OpenVPN 연결됨 · ${tempCountryLabel(active)} · ${active.latencyMs}ms · " +
+                        "${OpenVpnProbe.speedGradeOf(active).label} · $mbps (${active.server.ip})"
+                } else {
+                    "● 임시 OpenVPN 연결됨 · ${OpenVpnController.activeLabel.ifEmpty { "서버" }}"
+                }
                 text = if (tempCheckBadge.isNotEmpty()) "$base\n${tempCheckBadge}" else base
                 color = when {
                     tempCheckBlocked -> UiKit.FAIL
@@ -2444,7 +2481,16 @@ class MainActivity : Activity() {
                 }
             }
             st == OpenVpnController.State.CONNECTING -> {
-                text = tempProgressText.ifEmpty { "◐ 임시 OpenVPN 연결 중… ${OpenVpnController.activeLabel}" }
+                // v1.29: 연결 진행 중에도 등급을 보여준다 — 예: "◐ 임시 OpenVPN 연결 중… US · 45.1.1.1 · 45ms · 빠름"
+                val active = tempActiveProbe()
+                text = tempProgressText.ifEmpty {
+                    if (active != null) {
+                        "◐ 임시 OpenVPN 연결 중… ${tempCountryLabel(active)} ${active.server.ip} · " +
+                            "${active.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(active).label} 확인 중"
+                    } else {
+                        "◐ 임시 OpenVPN 연결 중… ${OpenVpnController.activeLabel}"
+                    }
+                }
                 color = UiKit.WARN
             }
             st == OpenVpnController.State.DISCONNECTING -> {
@@ -2460,10 +2506,10 @@ class MainActivity : Activity() {
                     text = "✕ $tempLastError"
                     color = UiKit.FAIL
                 } else if (tempCandidates.isNotEmpty()) {
-                    val first = preferredCandidates().first()
+                    val first = tempCandidates.first()
                     val krNote = if (loadTempExcludeKr()) " · 한국 제외" else ""
-                    val usNote = if (loadTempPreferUs()) " · 미국 우선" else ""
-                    text = "○ 꺼짐 · 연결 가능한 후보 ${tempCandidates.size}개 (1위 ${first.server.country} ${first.latencyMs}ms)$krNote$usNote"
+                    val usNote = if (loadTempPreferUs()) " · 미국 우선(후보 추출)" else ""
+                    text = "○ 꺼짐 · 연결 가능한 후보 ${tempCandidates.size}개 (1위 ${tempProbeSummary(first)})$krNote$usNote"
                     color = UiKit.INK_DIM
                 } else if (tempCandidatesEmptyNote.isNotEmpty()) {
                     text = tempCandidatesEmptyNote
@@ -2532,15 +2578,18 @@ class MainActivity : Activity() {
         tempCheckBlocked = false
         AppLog.i(
             "openvpn",
-            "다음 서버 시도(수동): ${next.server.country} ${next.server.ip} (/${VpnGateSelector.prefix16(next.server.ip)}.0.0/16)"
+            "다음 서버 시도(수동): ${next.server.country} ${next.server.ip} (/${VpnGateSelector.prefix16(next.server.ip)}.0.0/16) " +
+                "${next.proto.uppercase()} ${next.latencyMs}ms ${OpenVpnProbe.speedGradeOf(next).label}"
         )
         requestTempOpenVpnConnect(next.server)
     }
 
     /**
-     * 한 번 누르면 VPNGate 목록 → 최대 150개(/16 대역 다양성, 미국 우선 시 US → 그 외 나라 라운드로빈 → JP) →
-     * 병렬 연결·속도 테스트 → 가장 빠른 후보부터 연결 → 확인 주소의 실제 열림(Cloudflare 차단 여부) 확인 →
+     * 한 번 누르면 VPNGate 목록 → 최대 150개(측정 속도 우선, /16 대역 다양성, 미국 우선 시 US 먼저) →
+     * 병렬 연결·속도 테스트 → **속도 빠른 순** 후보부터 연결 → 확인 주소의 실제 열림(Cloudflare 차단 여부) 확인 →
      * 차단/실패면 다음 후보로 자동 전환 (v1.26, v1.28에서 최대 [MAX_TEMP_TRY]개=25개로 확대).
+     * v1.29: 미국 우선(preferUs)은 후보 150개를 뽑는 단계까지만 쓰고, 프로브 후 체크 순서는
+     *        [OpenVpnProbe.rankUsable]의 속도 빠른 순(빠름 → 보통 → 느림)을 그대로 따른다.
      */
     private fun startTempVpnAuto() {
         if (!tempAutoRunning.compareAndSet(false, true)) return
@@ -2601,20 +2650,22 @@ class MainActivity : Activity() {
                 }
                 val ranked = OpenVpnProbe.rankUsable(probes)
                 tempCandidates = ranked
-                // v1.28: 프로브 통과 후보에도 국가 우선순위를 적용한다 (US → 그 외 나라 라운드로빈 → JP, 공용 대역은 맨 뒤).
-                val ordered = if (preferUs) VpnGateSelector.prioritizeUsFirst(ranked) { it.server } else ranked
+                // v1.29: 프로브 후 체크 순서는 속도 빠른 순(ranked) 그대로 — 국가 우선(preferUs)으로 재정렬하지 않는다.
+                val ordered = ranked
                 val hs = ranked.count { it.handshakeOk }
+                val gradeCounts = VpnSpeedGrade.values().associateWith { g -> ranked.count { OpenVpnProbe.speedGradeOf(it) == g } }
                 AppLog.i(
                     "openvpn",
-                    "테스트 완료: ${ranked.size}/${top.size}개 사용 가능 (핸드셰이크 $hs, 캐시=${fetch.fromCache})" +
+                    "테스트 완료: ${ranked.size}/${top.size}개 사용 가능 (핸드셰이크 $hs, 빠름 ${gradeCounts[VpnSpeedGrade.FAST] ?: 0} · 보통 ${gradeCounts[VpnSpeedGrade.NORMAL] ?: 0} · 느림 ${gradeCounts[VpnSpeedGrade.SLOW] ?: 0}, 캐시=${fetch.fromCache})" +
                         (if (fetch.warning.isNotEmpty()) " 경고=${fetch.warning}" else "")
                 )
                 if (ordered.isNotEmpty()) {
                     AppLog.i(
                         "openvpn",
-                        "시도 순서(상위 ${minOf(10, ordered.size)}개): " +
+                        "시도 순서(속도 빠른 순 상위 ${minOf(10, ordered.size)}개): " +
                             ordered.take(10).joinToString(", ") {
-                                "${it.server.countryShort.ifBlank { it.server.country }} ${it.server.ip}"
+                                "${tempCountryLabel(it)} ${it.server.ip}(${it.latencyMs}ms·${OpenVpnProbe.speedGradeOf(it).label}·" +
+                                    String.format(java.util.Locale.US, "%.0fMbps)", it.server.speedMbps)
                             }
                     )
                 }
@@ -2630,11 +2681,12 @@ class MainActivity : Activity() {
                         val cand = ordered[i]
                         val server = cand.server
                         val prefix = VpnGateSelector.prefix16(server.ip)
-                        setTempProgress("◐ 열리는 서버 찾는 중 ${i + 1}/$maxTry (후보 ${ordered.size}개) · ${server.country} ${server.ip} (/$prefix)")
+                        setTempProgress("◐ 열리는 서버 찾는 중 ${i + 1}/$maxTry (후보 ${ordered.size}개) · ${tempProbeSummary(cand)} ${server.ip} 확인 중")
                         AppLog.i(
                             "openvpn",
                             "자동 후보 ${i + 1}/$maxTry (전체 ${ordered.size}개): ${server.country} ${server.ip} 대역=$prefix.0.0/16 " +
-                                "${cand.proto.uppercase()} ${cand.latencyMs}ms" +
+                                "${cand.proto.uppercase()} ${cand.latencyMs}ms ${OpenVpnProbe.speedGradeOf(cand).label} (" +
+                                String.format(java.util.Locale.US, "%.0f Mbps", server.speedMbps) + ")" +
                                 (if (checkUrl.isNotEmpty()) " → 확인 $checkUrl" else "")
                         )
                         tempCheckBadge = ""
@@ -2689,17 +2741,22 @@ class MainActivity : Activity() {
                         if (okResult != null) {
                             tempCheckBadge = okResult.badge
                             tempCheckBlocked = false
+                            val okProbe = tempCandidates.firstOrNull { it.server.ip == okServer.ip }
+                            val okSummary = if (okProbe != null) {
+                                val mbps = String.format(java.util.Locale.US, "%.0f Mbps", okServer.speedMbps)
+                                "${tempCountryLabel(okProbe)} · ${okProbe.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(okProbe).label} · $mbps · ${okServer.ip}"
+                            } else "${okServer.country} ${okServer.ip}"
                             AppLog.i("openvpn", "✅ 사이트 열림 확인! ${okServer.country} ${okServer.ip} — $checkUrl HTTP ${okResult.httpCode}")
                             runOnUiThread {
                                 if (!isFinishing && !isDestroyed) {
                                     Toast.makeText(
                                         this,
-                                        "✅ 사이트 열림 확인! ${okServer.country} ${okServer.ip}",
+                                        "✅ 사이트 열림 확인! $okSummary",
                                         Toast.LENGTH_LONG
                                     ).show()
                                     updateStatus(
                                         "임시 OpenVPN 연결됨",
-                                        "✅ 사이트 열림 확인! · ${okServer.country} ${okServer.ip}",
+                                        "✅ 사이트 열림 확인! · $okSummary",
                                         Color.parseColor("#2E7D32")
                                     )
                                 }
@@ -2896,7 +2953,12 @@ class MainActivity : Activity() {
 
     private fun startTempOpenVpnNow(server: VpnGateServer) {
         pendingTempServer = null
-        updateStatus("임시 OpenVPN 연결 중...", "${server.country} · ${server.ip}", Color.parseColor("#F57C00"))
+        // v1.29: 연결 중 상태에도 후보의 지연·등급을 함께 보여준다.
+        val probe = tempCandidates.firstOrNull { it.server.ip == server.ip }
+        val detail = if (probe != null) {
+            "${server.country} · ${server.ip} · ${probe.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(probe).label}"
+        } else "${server.country} · ${server.ip}"
+        updateStatus("임시 OpenVPN 연결 중...", detail, Color.parseColor("#F57C00"))
         uiHandler.postDelayed({
             if (isFinishing || isDestroyed) return@postDelayed
             if (BraveVPNService.running || WireGuardService.running) {
@@ -2935,12 +2997,12 @@ class MainActivity : Activity() {
         val labels = shown.mapIndexed { idx, p ->
             val port = p.server.ovpn.primaryRemote?.port ?: 0
             val hs = if (p.handshakeOk) "핸드셰이크 확인" else "연결 확인"
-            "${idx + 1}. ${p.server.country} ${p.server.ip}:$port (/${VpnGateSelector.prefix16(p.server.ip)})\n   " +
-                "${p.proto.uppercase()} · ${p.latencyMs}ms · $hs · " +
-                String.format(java.util.Locale.US, "%.0f Mbps", p.server.speedMbps)
+            // v1.29: 각 행에 속도 등급을 표시 — 예: "US · UDP · 45ms · 빠름 · 120 Mbps"
+            "${idx + 1}. ${tempCountryLabel(p)} ${p.server.ip}:$port (/${VpnGateSelector.prefix16(p.server.ip)})\n   " +
+                "${tempProbeDetail(p)} · $hs"
         }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("연결 가능한 빠른 서버 (${list.size}개 · 다른 대역 우선" + (if (excludeKr) " · 한국 제외" else "") + (if (preferUs) " · 미국 우선" else "") + ")")
+            .setTitle("연결 가능한 빠른 서버 (${list.size}개 · 속도 빠른 순" + (if (excludeKr) " · 한국 제외" else "") + (if (preferUs) " · 미국 우선 추출" else "") + ")")
             .setItems(labels) { _, idx ->
                 val chosen = shown.getOrNull(idx) ?: return@setItems
                 tempCheckBadge = ""
@@ -2972,16 +3034,23 @@ class MainActivity : Activity() {
     private fun syncOpenVpnHeroOnTransition() {
         if (BraveVPNService.running || WireGuardService.running || ServerService.running) return
         when (OpenVpnController.state) {
-            OpenVpnController.State.CONNECTED -> updateStatus(
-                "임시 OpenVPN 연결됨",
-                OpenVpnController.activeLabel.ifEmpty { "VPNGate 서버" } + " · 차단 우회용",
-                Color.parseColor("#2E7D32")
-            )
-            OpenVpnController.State.CONNECTING -> updateStatus(
-                "임시 OpenVPN 연결 중...",
-                OpenVpnController.activeLabel,
-                Color.parseColor("#F57C00")
-            )
+            OpenVpnController.State.CONNECTED -> {
+                val active = tempActiveProbe()
+                val detail = if (active != null) {
+                    val mbps = String.format(java.util.Locale.US, "%.0f Mbps", active.server.speedMbps)
+                    "${tempCountryLabel(active)} · ${active.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(active).label} · $mbps · 차단 우회용"
+                } else {
+                    OpenVpnController.activeLabel.ifEmpty { "VPNGate 서버" } + " · 차단 우회용"
+                }
+                updateStatus("임시 OpenVPN 연결됨", detail, Color.parseColor("#2E7D32"))
+            }
+            OpenVpnController.State.CONNECTING -> {
+                val active = tempActiveProbe()
+                val detail = if (active != null) {
+                    "${OpenVpnController.activeLabel} · ${tempProbeSummary(active)}"
+                } else OpenVpnController.activeLabel
+                updateStatus("임시 OpenVPN 연결 중...", detail, Color.parseColor("#F57C00"))
+            }
             OpenVpnController.State.FAILED -> updateStatus(
                 "임시 OpenVPN 실패",
                 OpenVpnController.lastError.ifEmpty { "서버 응답 없음" },
