@@ -28,7 +28,28 @@ class MainActivity : Activity() {
     private lateinit var btnClientUdp: Button
     private lateinit var btnClientTcp: Button
     private lateinit var btnDisconnect: Button
+    private lateinit var btnHeaderDisconnect: Button
     private lateinit var btnScan: Button
+
+    // ── 차단 우회용 임시 OpenVPN ─────────────────────────────────────
+    private var tvTempVpnStatus: TextView? = null
+    private var btnTempVpnAuto: Button? = null
+    private var btnTempVpnList: Button? = null
+    private var btnTempVpnStop: Button? = null
+    private var tempCandidates: List<ServerProbe> = emptyList()
+    private val tempAutoRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var tempProgressText = ""
+    @Volatile private var tempLastError = ""
+    private var pendingTempServer: VpnGateServer? = null
+    private val openVpnListener: () -> Unit = {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                refresh()
+                syncTempOpenVpnCard()
+                syncOpenVpnHeroOnTransition()
+            }
+        }
+    }
     private lateinit var btnExitApp: Button
     private lateinit var btnLocalGuard: Button
     private lateinit var qrView: ImageView
@@ -85,6 +106,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        OpenVpnController.init(this)
+        OpenVpnController.addStateListener(openVpnListener)
         requestNecessaryPermissions()
         buildPremiumUI()
         startStatsUpdater()
@@ -201,19 +224,31 @@ class MainActivity : Activity() {
     }
 
     private fun buildPremiumUI() {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(UiKit.BG)
+        }
+        // 화면 최상단 고정 헤더: 스크롤해도 우측 상단 [연결 끊기] 버튼이 항상 보인다.
+        val headerWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(UiKit.BG)
+            setPadding(
+                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 12f),
+                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 4f)
+            )
+        }
+        headerWrap.addView(buildHeaderRow())
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.BG)
             setPadding(
-                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 16f),
+                UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 6f),
                 UiKit.dp(this@MainActivity, 16f), UiKit.dp(this@MainActivity, 28f)
             )
         }
 
-        root.addView(buildHeaderRow())
-        root.addView(buildHeroCard(), LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = UiKit.dp(this@MainActivity, 14f)
-        })
+        root.addView(buildHeroCard(), LinearLayout.LayoutParams(-1, -2))
 
         // ── 주 동작: 이 폰 보호 VPN ──────────────────────────────────────
         btnLocalGuard = UiKit.button(this, "이 폰 보호 VPN 켜기", UiKit.ACCENT_DARK, heightDp = 56f, sizeSp = 15f).apply {
@@ -284,6 +319,10 @@ class MainActivity : Activity() {
         root.addView(buildEmbeddedXrayCard(),
             LinearLayout.LayoutParams(-1, -2))
 
+        root.addView(UiKit.sectionTitle(this, "차단 우회용 임시 OPENVPN", topDp = 16f),
+            LinearLayout.LayoutParams(-1, -2))
+        root.addView(buildTempOpenVpnCard(), LinearLayout.LayoutParams(-1, -2))
+
         // ── 보호 기능 ────────────────────────────────────────────────────
         root.addView(UiKit.sectionTitle(this, "보호 기능"), LinearLayout.LayoutParams(-1, -2))
         addProtectionCards(root)
@@ -291,12 +330,15 @@ class MainActivity : Activity() {
         addAdvancedSection(root)
         addHintBlock(root)
 
-        setContentView(ScrollView(this).apply {
+        outer.addView(headerWrap, LinearLayout.LayoutParams(-1, -2))
+        outer.addView(ScrollView(this).apply {
             addView(root)
             isFillViewport = true
-        })
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(outer)
 
         refresh()
+        syncTempOpenVpnCard()
     }
 
     private fun buildHeaderRow(): LinearLayout {
@@ -306,15 +348,31 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 4f), 0, UiKit.dp(this@MainActivity, 4f), 0)
             addView(UiKit.text(this@MainActivity, "MyInternet", 21f, UiKit.NAVY, bold = true),
                 LinearLayout.LayoutParams(0, -2, 1f))
+            btnHeaderDisconnect = Button(this@MainActivity).apply {
+                text = "연결 끊기"
+                textSize = 12f
+                isAllCaps = false
+                setTypeface(null, Typeface.BOLD)
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(UiKit.dp(this@MainActivity, 12f), 0, UiKit.dp(this@MainActivity, 12f), 0)
+                setBackground(UiKit.rounded(this@MainActivity, 12f, 0xFFE3EAF2.toInt()))
+                setTextColor(UiKit.INK_FAINT)
+                isEnabled = false
+                setOnClickListener { disconnectAllConnections() }
+            }
+            addView(btnHeaderDisconnect, LinearLayout.LayoutParams(-2, UiKit.dp(this@MainActivity, 36f)).apply {
+                rightMargin = UiKit.dp(this@MainActivity, 8f)
+            })
             addView(UiKit.chip(this@MainActivity, "v" + appVersionName(), 0xFFE8EEF5.toInt(), UiKit.ACCENT_DARK))
         }
     }
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.23"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.24"
         } catch (_: Throwable) {
-            "1.23"
+            "1.24"
         }
     }
 
@@ -670,6 +728,7 @@ class MainActivity : Activity() {
         ).show()
 
         try {
+            OpenVpnController.disconnect(this)
             LocalHotspot.stop()
             stopService(Intent(this, ServerService::class.java))
             stopClientSafely(silent = true)
@@ -687,7 +746,7 @@ class MainActivity : Activity() {
 
         var tries = 0
         fun checkAndKill() {
-            val busy = BraveVPNService.running || WireGuardService.running || ServerService.running || XrayService.running
+            val busy = BraveVPNService.running || WireGuardService.running || ServerService.running || XrayService.running || OpenVpnController.isActive()
             if (!busy || tries >= 6) {
                 try {
                     finishAndRemoveTask()
@@ -749,6 +808,25 @@ class MainActivity : Activity() {
                 }
             }
             tvSession.text = sessionText
+        } else if (OpenVpnController.isConnected()) {
+            val tx = OpenVpnController.totalOut
+            val rx = OpenVpnController.totalIn
+            val dTx = (tx - lastTx).coerceAtLeast(0L)
+            val dRx = (rx - lastRx).coerceAtLeast(0L)
+            tvDown.text = SpeedFormat.rate(dRx)
+            tvUp.text = SpeedFormat.rate(dTx)
+            tvPing.text = "—"
+            lastTx = tx
+            lastRx = rx
+            val uptime = OpenVpnController.connectedMillis()
+            tvSession.text = buildString {
+                append("임시 OpenVPN · ")
+                append(OpenVpnController.activeLabel.ifEmpty { "연결됨" })
+                if (uptime > 0L) {
+                    append(" · ")
+                    append(SpeedFormat.duration(uptime))
+                }
+            }
         } else {
             tvDown.text = "—"
             tvUp.text = "—"
@@ -758,6 +836,7 @@ class MainActivity : Activity() {
             tvSession.text = when {
                 XrayService.isCoreAlive() -> "내장 우회 준비됨 · VPN 은 꺼짐"
                 ServerService.running -> "핫스팟 서버 실행 중 · 연결 대기"
+                OpenVpnController.state == OpenVpnController.State.CONNECTING -> "임시 OpenVPN 연결 중…"
                 else -> "세션 —"
             }
             if (BraveVPNService.lastError.isNotEmpty() && !isConnecting) {
@@ -1020,6 +1099,14 @@ class MainActivity : Activity() {
                 return
             }
 
+            if (OpenVpnController.state == OpenVpnController.State.CONNECTED ||
+                OpenVpnController.state == OpenVpnController.State.CONNECTING) {
+                OpenVpnController.disconnect(this)
+                uiHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed) reallyStartWg(confPath)
+                }, 700)
+                return
+            }
             if (XrayService.running || XrayService.starting) {
                 startService(Intent(this, XrayService::class.java).setAction("stop"))
             }
@@ -1056,6 +1143,10 @@ class MainActivity : Activity() {
     }
 
     private fun stopWireGuard() {
+        stopWireGuardInternal(silent = false)
+    }
+
+    private fun stopWireGuardInternal(silent: Boolean) {
         try {
             if (WireGuardService.running) {
                 startService(Intent(this, WireGuardService::class.java).setAction("stop"))
@@ -1064,7 +1155,9 @@ class MainActivity : Activity() {
             }
         } catch (_: Throwable) {}
 
-        updateStatus("대기 중", "WireGuard 해제됨", Color.parseColor("#333333"))
+        if (!silent) {
+            updateStatus("대기 중", "WireGuard 해제됨", Color.parseColor("#333333"))
+        }
         uiHandler.postDelayed({ refresh() }, 500)
     }
 
@@ -1117,11 +1210,19 @@ class MainActivity : Activity() {
         uiHandler.removeCallbacks(timeoutRunnable)
         uiHandler.postDelayed(timeoutRunnable, 15000)
 
+        val hadTempOpenVpn = OpenVpnController.state == OpenVpnController.State.CONNECTED ||
+            OpenVpnController.state == OpenVpnController.State.CONNECTING
+        if (hadTempOpenVpn) OpenVpnController.disconnect(this)
+
         val prep = VpnService.prepare(this)
         if (prep != null) {
             pendingHost = host
             @Suppress("DEPRECATION")
             startActivityForResult(prep, 100)
+        } else if (hadTempOpenVpn) {
+            uiHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) startVpn(host)
+            }, 700)
         } else {
             startVpn(host)
         }
@@ -1340,11 +1441,25 @@ class MainActivity : Activity() {
             } else {
                 updateStatus("권한 거부", "WireGuard VPN 권한 필요", Color.RED)
             }
+        } else if (requestCode == REQ_TEMP_OPENVPN) {
+            val server = pendingTempServer
+            if (resultCode == Activity.RESULT_OK && server != null) {
+                startTempOpenVpnNow(server)
+            } else {
+                tempLastError = "VPN 권한 승인이 필요합니다"
+                updateStatus("권한 거부", "임시 OpenVPN VPN 권한 필요", Color.RED)
+                refresh()
+                syncTempOpenVpnCard()
+            }
         } else if (requestCode == 100) {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)
-            if (resultCode == Activity.RESULT_OK) {
+            if (resultCode == Activity.RESULT_OK && pendingHost.isNotBlank()) {
                 startVpn(pendingHost)
+            } else if (resultCode == Activity.RESULT_OK) {
+                // 권한 창이 뜬 동안 상단 [연결 끊기]로 취소된 경우
+                updateStatus("대기 중", "연결이 취소되었습니다", UiKit.IDLE)
+                refresh()
             } else {
                 updateStatus("권한 거부", "VPN 권한 승인이 필요합니다", Color.RED)
                 refresh()
@@ -1472,6 +1587,26 @@ class MainActivity : Activity() {
         val srvOn = ServerService.running
         val activeMode = BraveVPNService.currentActiveMode
         val coreAlive = XrayService.isCoreAlive()
+        val ovState = OpenVpnController.state
+        val ovOn = ovState == OpenVpnController.State.CONNECTED
+        val ovActive = OpenVpnController.isActive()
+
+        // 상단 우측 [연결 끊기] 버튼: 살아 있는 연결이 하나라도 있으면 빨간색 강조 + 활성.
+        val headerState = ConnectionStopPolicy.headerState(
+            ConnectionFlags(
+                braveVpn = vpnOn,
+                wireGuard = wgOn,
+                hotspotServer = srvOn,
+                embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || coreAlive,
+                tempOpenVpn = ovActive,
+                connecting = isConnecting || OpenVpnController.isConnecting()
+            )
+        )
+        btnHeaderDisconnect.text = headerState.label
+        btnHeaderDisconnect.isEnabled = headerState.enabled
+        btnHeaderDisconnect.alpha = 1f
+        UiKit.paint(btnHeaderDisconnect, if (headerState.highlighted) UiKit.FAIL else 0xFFE3EAF2.toInt(), 12f)
+        btnHeaderDisconnect.setTextColor(if (headerState.highlighted) Color.WHITE else UiKit.INK_FAINT)
 
         if (srvOn) {
             btnServer.text = "핫스팟 서버 중지 (실행 중)"
@@ -1493,6 +1628,8 @@ class MainActivity : Activity() {
             vpnOn && activeMode == "local" -> "이 폰 보호"
             vpnOn -> "핫스팟 ${activeMode.uppercase()}"
             wgOn -> "WireGuard"
+            ovOn -> "임시 OpenVPN"
+            ovState == OpenVpnController.State.CONNECTING || ovState == OpenVpnController.State.DISCONNECTING -> "임시 OpenVPN 연결 중"
             srvOn -> "핫스팟 서버"
             coreAlive -> "우회 준비됨"
             else -> "꺼짐"
@@ -1533,17 +1670,26 @@ class MainActivity : Activity() {
 
         if (!isConnecting && BraveVPNService.lastError.isEmpty() && (srvOn || vpnOn || wgOn)) {
             syncStatusSummary()
-        } else if (!isConnecting && !srvOn && !vpnOn && !wgOn && BraveVPNService.lastError.isEmpty()) {
-            updateStatus(
-                "대기 중",
-                if (coreAlive) "내장 우회 준비됨 · VPN 은 꺼짐" else "아래 버튼을 눌러 시작하세요",
-                UiKit.IDLE
-            )
+        } else if (!isConnecting && !srvOn && !vpnOn && !wgOn && !ovActive && BraveVPNService.lastError.isEmpty()) {
+            if (ovState == OpenVpnController.State.FAILED) {
+                updateStatus(
+                    "임시 OpenVPN 실패",
+                    OpenVpnController.lastError.ifEmpty { "서버 응답 없음" },
+                    Color.RED
+                )
+            } else {
+                updateStatus(
+                    "대기 중",
+                    if (coreAlive) "내장 우회 준비됨 · VPN 은 꺼짐" else "아래 버튼을 눌러 시작하세요",
+                    UiKit.IDLE
+                )
+            }
         }
 
         adblockStatusTv?.text = getAdGuardStatus()
         dnsStatusTv?.text = getDnsStatus()
         syncFirewallCard()
+        syncTempOpenVpnCard()
 
         // 접혀 있는 고급 영역에서도 핫스팟 서버가 켜졌는지는 보이게 한다.
         advancedArrow?.text = buildString {
@@ -1626,6 +1772,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        OpenVpnController.removeStateListener(openVpnListener)
         super.onDestroy()
         uiHandler.removeCallbacksAndMessages(null)
     }
@@ -1673,6 +1820,10 @@ class MainActivity : Activity() {
     }
 
     private fun stopEmbeddedXrayService() {
+        stopEmbeddedXrayServiceInternal(silent = false)
+    }
+
+    private fun stopEmbeddedXrayServiceInternal(silent: Boolean) {
         try {
             if (XrayService.running || XrayService.starting || XrayService.transitioning) {
                 startService(Intent(this, XrayService::class.java).setAction("stop"))
@@ -1680,6 +1831,7 @@ class MainActivity : Activity() {
                 stopService(Intent(this, XrayService::class.java))
             }
         } catch (_: Throwable) {}
+        if (!silent) syncXrayCard()
         uiHandler.postDelayed({ refresh() }, 400)
     }
 
@@ -1897,6 +2049,410 @@ class MainActivity : Activity() {
         return card
     }
 
+    // ── 상단 우측 [연결 끊기] · 전체 연결 정리 ─────────────────────────
+
+    private fun currentConnectionFlags(): ConnectionFlags = ConnectionFlags(
+        braveVpn = BraveVPNService.running,
+        wireGuard = WireGuardService.running,
+        hotspotServer = ServerService.running,
+        embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || XrayService.isCoreAlive(),
+        tempOpenVpn = OpenVpnController.isActive(),
+        connecting = isConnecting || OpenVpnController.isConnecting()
+    )
+
+    /**
+     * 상단 우측 [연결 끊기]: 살아 있는 모든 연결(임시 OpenVPN · 이 폰 보호 VPN · WireGuard ·
+     * 내장 우회 Xray · 핫스팟 ServerService)을 정해진 순서로 안전하게 종료한다.
+     */
+    private fun disconnectAllConnections() {
+        val plan = ConnectionStopPolicy.plan(currentConnectionFlags())
+        if (!plan.needed) {
+            Toast.makeText(this, "끊을 연결이 없습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isConnecting = false
+        pendingHost = ""
+        pendingTempServer = null
+        pendingNetwork = null
+        uiHandler.removeCallbacks(timeoutRunnable)
+        tempProgressText = ""
+
+        if (plan.cancelPendingConnect) {
+            try { stopService(Intent(this, BraveVPNService::class.java)) } catch (_: Throwable) {}
+            if (OpenVpnController.isConnecting()) {
+                try { OpenVpnController.disconnect(this) } catch (_: Throwable) {}
+            }
+        }
+
+        for (target in plan.targets) {
+            try {
+                when (target) {
+                    StopTarget.TEMP_OPENVPN -> OpenVpnController.disconnect(this)
+                    StopTarget.BRAVE_VPN -> stopClientSafely(silent = true)
+                    StopTarget.WIREGUARD -> stopWireGuardInternal(silent = true)
+                    StopTarget.EMBEDDED_XRAY -> stopEmbeddedXrayServiceInternal(silent = true)
+                    StopTarget.HOTSPOT_SERVER -> {
+                        LocalHotspot.stop()
+                        stopService(Intent(this, ServerService::class.java))
+                        if (this::qrView.isInitialized) qrView.visibility = View.GONE
+                    }
+                }
+            } catch (t: Throwable) {
+                AppLog.e("ui", "연결 끊기 실패: $target", t)
+            }
+        }
+
+        lastTx = 0L
+        lastRx = 0L
+        updateStatus("대기 중", "모든 연결을 끊었습니다", UiKit.IDLE)
+        Toast.makeText(this, "모든 연결을 끊었습니다.", Toast.LENGTH_SHORT).show()
+
+        // 남아 있는 터널·프로세스 바인딩이 있으면 한 번 더 정리한다.
+        uiHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            try { (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).bindProcessToNetwork(null) } catch (_: Throwable) {}
+            refresh()
+            syncXrayCard()
+            syncTempOpenVpnCard()
+        }, 600)
+    }
+
+    // ── 차단 우회용 임시 OpenVPN UI/자동화 ────────────────────────────
+
+    private fun buildTempOpenVpnCard(): LinearLayout {
+        val card = UiKit.card(this, fill = UiKit.SURFACE)
+
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(
+            UiKit.text(this, "임시 OpenVPN (공개 VPNGate)", 14f, UiKit.INK, bold = true),
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        titleRow.addView(UiKit.chip(this, "차단 시에만", 0xFF4A148C.toInt(), 0xFFEDE7F6.toInt()))
+
+        val desc = UiKit.text(
+            this,
+            "Cloudflare 'Sorry, you have been blocked' 등으로 내장 우회가 막힐 때만 쓰는 임시 통로입니다.\n" +
+                "최신 공개 OpenVPN 목록에서 상위 50개를 뽑아 연결·속도를 병렬로 검증하고, " +
+                "실제로 응답하는 가장 빠른 서버에 한 번에 연결합니다.",
+            11f, UiKit.INK_DIM
+        ).apply { setPadding(0, UiKit.dp(this@MainActivity, 6f), 0, UiKit.dp(this@MainActivity, 8f)) }
+
+        val statusTv = UiKit.text(this, "○ 꺼짐 · 필요할 때만 한 번 누르세요", 12f, UiKit.INK_DIM, bold = true).apply {
+            setBackground(UiKit.rounded(this@MainActivity, 10f, 0xFFFAF7FF.toInt()))
+            setPadding(UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 8f),
+                UiKit.dp(this@MainActivity, 10f), UiKit.dp(this@MainActivity, 8f))
+            maxLines = 4
+        }
+        tvTempVpnStatus = statusTv
+
+        val autoBtn = UiKit.button(
+            this, "자동 추출 · 테스트 · 연결 (상위 50개)",
+            0xFF4A148C.toInt(), heightDp = 46f, sizeSp = 13f
+        ).apply { setOnClickListener { startTempVpnAuto() } }
+        btnTempVpnAuto = autoBtn
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val listBtn = UiKit.button(
+            this, "후보 목록 보기", 0xFFEDE7F6.toInt(), 0xFF4A148C.toInt(), heightDp = 40f, sizeSp = 12f
+        ).apply { setOnClickListener { showTempCandidatesDialog() } }
+        btnTempVpnList = listBtn
+        val stopBtn = UiKit.button(
+            this, "임시 OpenVPN 끄기", 0xFFF3E5F5.toInt(), 0xFF6A1B9A.toInt(), heightDp = 40f, sizeSp = 12f
+        ).apply { setOnClickListener { stopTempOpenVpn() } }
+        btnTempVpnStop = stopBtn
+        row.addView(listBtn, LinearLayout.LayoutParams(0, UiKit.dp(this@MainActivity, 40f), 1f).apply {
+            rightMargin = UiKit.dp(this@MainActivity, 5f)
+        })
+        row.addView(stopBtn, LinearLayout.LayoutParams(0, UiKit.dp(this@MainActivity, 40f), 1f).apply {
+            leftMargin = UiKit.dp(this@MainActivity, 5f)
+        })
+
+        val note = UiKit.text(
+            this,
+            "· VPNGate.net 공개 API 사용 · 무료 계정(vpn/vpn) 자동 입력 · 내장 우회가 아니라 마지막 수단으로만 쓰세요.",
+            10f, UiKit.INK_FAINT
+        ).apply { setPadding(0, UiKit.dp(this@MainActivity, 8f), 0, 0) }
+
+        card.addView(titleRow)
+        card.addView(desc)
+        card.addView(statusTv, LinearLayout.LayoutParams(-1, -2))
+        card.addView(autoBtn, LinearLayout.LayoutParams(-1, UiKit.dp(this@MainActivity, 46f)).apply {
+            topMargin = UiKit.dp(this@MainActivity, 10f)
+        })
+        card.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = UiKit.dp(this@MainActivity, 8f)
+        })
+        card.addView(note)
+        return card
+    }
+
+    private fun syncTempOpenVpnCard() {
+        val statusTv = tvTempVpnStatus ?: return
+        val autoBtn = btnTempVpnAuto ?: return
+        val st = OpenVpnController.state
+        val busy = tempAutoRunning.get()
+
+        autoBtn.isEnabled = !busy && st != OpenVpnController.State.CONNECTING && st != OpenVpnController.State.DISCONNECTING
+        autoBtn.alpha = if (autoBtn.isEnabled) 1f else 0.55f
+        autoBtn.text = when {
+            busy -> "자동 추출 · 테스트 중…"
+            st == OpenVpnController.State.CONNECTED -> "다시 추출해서 더 빠른 서버로 연결"
+            else -> "자동 추출 · 테스트 · 연결 (상위 50개)"
+        }
+
+        val text: String
+        val color: Int
+        when (st) {
+            OpenVpnController.State.CONNECTED -> {
+                text = "● 임시 OpenVPN 연결됨 · ${OpenVpnController.activeLabel.ifEmpty { "서버" }}"
+                color = UiKit.OK
+            }
+            OpenVpnController.State.CONNECTING -> {
+                text = "◐ 임시 OpenVPN 연결 중… ${OpenVpnController.activeLabel}"
+                color = UiKit.WARN
+            }
+            OpenVpnController.State.DISCONNECTING -> {
+                text = "◐ 임시 OpenVPN 끄는 중…"
+                color = UiKit.WARN
+            }
+            OpenVpnController.State.FAILED -> {
+                text = "✕ ${OpenVpnController.lastError.ifEmpty { "연결 실패" }}"
+                color = UiKit.FAIL
+            }
+            else -> {
+                if (busy) {
+                    text = tempProgressText.ifEmpty { "◐ 자동 추출 준비 중…" }
+                    color = UiKit.WARN
+                } else if (tempLastError.isNotEmpty()) {
+                    text = "✕ $tempLastError"
+                    color = UiKit.FAIL
+                } else if (tempCandidates.isNotEmpty()) {
+                    val first = tempCandidates.first()
+                    text = "○ 꺼짐 · 연결 가능한 후보 ${tempCandidates.size}개 (1위 ${first.server.country} ${first.latencyMs}ms)"
+                    color = UiKit.INK_DIM
+                } else {
+                    text = "○ 꺼짐 · 필요할 때만 한 번 누르세요"
+                    color = UiKit.INK_DIM
+                }
+            }
+        }
+        statusTv.text = text
+        statusTv.setTextColor(color)
+
+        btnTempVpnList?.let {
+            it.isEnabled = tempCandidates.isNotEmpty()
+            it.alpha = if (it.isEnabled) 1f else 0.45f
+        }
+        btnTempVpnStop?.let {
+            it.isEnabled = st == OpenVpnController.State.CONNECTED ||
+                st == OpenVpnController.State.CONNECTING || st == OpenVpnController.State.DISCONNECTING
+            it.alpha = if (it.isEnabled) 1f else 0.45f
+        }
+    }
+
+    private fun setTempProgress(text: String) {
+        tempProgressText = text
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && tempAutoRunning.get()) {
+                tvTempVpnStatus?.text = text
+                tvTempVpnStatus?.setTextColor(UiKit.WARN)
+            }
+        }
+    }
+
+    /** 한 번 누르면 VPNGate 목록 → 상위 50개 → 병렬 연결·속도 테스트 → 가장 빠른 서버 자동 연결까지 진행. */
+    private fun startTempVpnAuto() {
+        if (!tempAutoRunning.compareAndSet(false, true)) return
+        tempLastError = ""
+        tempProgressText = "◐ VPNGate 최신 목록 받는 중…"
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) syncTempOpenVpnCard()
+        }
+        Thread {
+            var failure: String? = null
+            try {
+                val fetch = VpnGateClient.fetchServers(filesDir, onStage = { stage -> setTempProgress("◐ $stage") })
+                val all = fetch.result
+                AppLog.i("openvpn", "VPNGate 파싱: 서버 ${all.servers.size}개 (전체 ${all.totalRows}, 제외 ${all.skippedRows}) source=${fetch.sourceUrl}")
+                val top = VpnGateSelector.selectTop(all.servers, VpnGateSelector.DEFAULT_LIMIT)
+                if (top.isEmpty()) {
+                    throw java.io.IOException(all.error.ifEmpty { "VPNGate 서버가 비어 있습니다" })
+                }
+                setTempProgress("◐ 최신 ${top.size}개 연결·속도 테스트 중… 0/${top.size}")
+                var lastUiAt = 0L
+                val probes = OpenVpnProbe.probeAll(
+                    top,
+                    timeoutMs = OpenVpnProbe.DEFAULT_TIMEOUT_MS,
+                    parallelism = OpenVpnProbe.DEFAULT_PARALLELISM
+                ) { done, total ->
+                    val now = System.currentTimeMillis()
+                    if (done == total || now - lastUiAt >= 350L) {
+                        lastUiAt = now
+                        setTempProgress("◐ 연결·속도 테스트 중… $done/$total")
+                    }
+                }
+                val ranked = OpenVpnProbe.rankUsable(probes)
+                tempCandidates = ranked
+                val hs = ranked.count { it.handshakeOk }
+                AppLog.i(
+                    "openvpn",
+                    "테스트 완료: ${ranked.size}/${top.size}개 사용 가능 (핸드셰이크 $hs, 캐시=${fetch.fromCache})" +
+                        (if (fetch.warning.isNotEmpty()) " 경고=${fetch.warning}" else "")
+                )
+                if (ranked.isEmpty()) {
+                    failure = "연결 가능한 서버가 없습니다 (${top.size}개 중 응답 없음)"
+                } else {
+                    val best = ranked.first()
+                    setTempProgress("◐ 가장 빠른 서버: ${best.server.country} ${best.server.ip} (${best.latencyMs}ms)")
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this,
+                                "가장 빠른 서버: ${best.server.country} ${best.server.ip} · ${best.latencyMs}ms",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            requestTempOpenVpnConnect(best.server)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                failure = t.message ?: t.javaClass.simpleName
+                AppLog.e("openvpn", "임시 OpenVPN 자동 추출 실패", t)
+            } finally {
+                failure?.let { tempLastError = it }
+                tempProgressText = ""
+                tempAutoRunning.set(false)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        refresh()
+                        syncTempOpenVpnCard()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; name = "temp-openvpn-auto" }.start()
+    }
+
+    private fun requestTempOpenVpnConnect(server: VpnGateServer) {
+        if (isFinishing || isDestroyed) return
+        tempLastError = ""
+        // VPN 인터페이스 충돌 방지: 기존 VPN(BraveVPN/WireGuard/이전 임시 OpenVPN)은 자동 정리한다.
+        if (BraveVPNService.running || isConnecting) stopClientSafely(silent = true)
+        if (WireGuardService.running) stopWireGuardInternal(silent = true)
+        if (XrayService.running || XrayService.starting || XrayService.transitioning) {
+            stopEmbeddedXrayServiceInternal(silent = true)
+        }
+        if (OpenVpnController.state == OpenVpnController.State.CONNECTED ||
+            OpenVpnController.state == OpenVpnController.State.CONNECTING) {
+            OpenVpnController.disconnect(this)
+        }
+        uiHandler.removeCallbacks(timeoutRunnable)
+        isConnecting = false
+        pendingTempServer = server
+
+        val prep = VpnService.prepare(this)
+        if (prep != null) {
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(prep, REQ_TEMP_OPENVPN)
+            } catch (t: Throwable) {
+                tempLastError = "VPN 권한 요청 실패: ${t.message}"
+                refresh()
+                syncTempOpenVpnCard()
+            }
+        } else {
+            startTempOpenVpnNow(server)
+        }
+    }
+
+    private fun startTempOpenVpnNow(server: VpnGateServer) {
+        pendingTempServer = null
+        updateStatus("임시 OpenVPN 연결 중...", "${server.country} · ${server.ip}", Color.parseColor("#F57C00"))
+        uiHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            if (BraveVPNService.running || WireGuardService.running) {
+                stopClientSafely(silent = true)
+                stopWireGuardInternal(silent = true)
+                uiHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed) reallyConnectTempOpenVpn(server)
+                }, 600)
+            } else {
+                reallyConnectTempOpenVpn(server)
+            }
+        }, 550)
+    }
+
+    private fun reallyConnectTempOpenVpn(server: VpnGateServer) {
+        if (isFinishing || isDestroyed) return
+        val ok = OpenVpnController.connect(this, server)
+        if (!ok) {
+            tempLastError = OpenVpnController.lastError.ifEmpty { "OpenVPN 시작 실패" }
+            updateStatus("임시 OpenVPN 실패", tempLastError, Color.RED)
+        }
+        refresh()
+        syncTempOpenVpnCard()
+    }
+
+    private fun showTempCandidatesDialog() {
+        val list = tempCandidates
+        if (list.isEmpty()) {
+            Toast.makeText(this, "먼저 [자동 추출 · 테스트 · 연결]을 눌러 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val shown = list.take(20)
+        val labels = shown.mapIndexed { idx, p ->
+            val port = p.server.ovpn.primaryRemote?.port ?: 0
+            val hs = if (p.handshakeOk) "핸드셰이크 확인" else "연결 확인"
+            "${idx + 1}. ${p.server.country} ${p.server.ip}:$port\n   " +
+                "${p.proto.uppercase()} · ${p.latencyMs}ms · $hs · " +
+                String.format(java.util.Locale.US, "%.0f Mbps", p.server.speedMbps)
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("연결 가능한 빠른 서버 (${list.size}개)")
+            .setItems(labels) { _, idx ->
+                val chosen = shown.getOrNull(idx) ?: return@setItems
+                requestTempOpenVpnConnect(chosen.server)
+            }
+            .setPositiveButton("다시 추출·테스트") { _, _ -> startTempVpnAuto() }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
+    private fun stopTempOpenVpn() {
+        if (OpenVpnController.state == OpenVpnController.State.IDLE && !OpenVpnController.isActive()) {
+            Toast.makeText(this, "임시 OpenVPN이 꺼져 있습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        OpenVpnController.disconnect(this)
+        updateStatus("대기 중", "임시 OpenVPN 해제 중…", UiKit.IDLE)
+        uiHandler.postDelayed({ refresh(); syncTempOpenVpnCard() }, 500)
+    }
+
+    private fun syncOpenVpnHeroOnTransition() {
+        if (BraveVPNService.running || WireGuardService.running || ServerService.running) return
+        when (OpenVpnController.state) {
+            OpenVpnController.State.CONNECTED -> updateStatus(
+                "임시 OpenVPN 연결됨",
+                OpenVpnController.activeLabel.ifEmpty { "VPNGate 서버" } + " · 차단 우회용",
+                Color.parseColor("#2E7D32")
+            )
+            OpenVpnController.State.CONNECTING -> updateStatus(
+                "임시 OpenVPN 연결 중...",
+                OpenVpnController.activeLabel,
+                Color.parseColor("#F57C00")
+            )
+            OpenVpnController.State.FAILED -> updateStatus(
+                "임시 OpenVPN 실패",
+                OpenVpnController.lastError.ifEmpty { "서버 응답 없음" },
+                Color.RED
+            )
+            OpenVpnController.State.IDLE -> updateStatus("대기 중", "임시 OpenVPN 연결이 해제되었습니다", UiKit.IDLE)
+            else -> {}
+        }
+    }
+
     private fun buildToggleCard(title: String, desc: String, key: String): LinearLayout {
         val card = UiKit.card(this, fill = UiKit.SURFACE)
         val sw = Switch(this).apply {
@@ -1964,5 +2520,9 @@ class MainActivity : Activity() {
                 ).show()
             }
         }
+    }
+
+    companion object {
+        private const val REQ_TEMP_OPENVPN = 104
     }
 }

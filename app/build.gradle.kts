@@ -12,8 +12,8 @@ android {
         applicationId = "com.myinternet.share"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.23"
+        versionCode = 7
+        versionName = "1.24"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -31,6 +31,14 @@ android {
     externalNativeBuild {
         ndkBuild {
             path = file("src/main/jni/Android.mk")
+        }
+    }
+
+    // v1.24: 임시 OpenVPN(ics-openvpn AAR)은 네이티브 실행 파일(libovpnexec.so)을 꺼내 실행하므로
+    //       .so 를 APK 안에서 꺼내 쓰는 방식(useLegacyPackaging)이 필요하다.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 
@@ -67,6 +75,9 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.wireguard.android:tunnel:1.0.20230706")
+    // v1.24: ics-openvpn 0.7.55 library repack(AAR, OpenVPN 2.7 + OpenSSL 3.4.1, arm64-v8a/armeabi-v7a 포함)
+    //       app/libs/ 폴더의 fileTree 로 자동 포함된다. (de.blinkt.openvpn AAR)
+    implementation("androidx.annotation:annotation:1.9.1")
 
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
 
