@@ -22,6 +22,10 @@ class App : Application() {
         try {
             EmbeddedXrayManager.repairProfiles(this)
         } catch (_: Throwable) {}
+        // v1.31: 분할 터널링용 설치 앱 목록을 백그라운드에서 미리 읽어 둔다.
+        try {
+            SplitTunnelManager.prefetchInstalledAppsAsync(this)
+        } catch (_: Throwable) {}
     }
 
     companion object {

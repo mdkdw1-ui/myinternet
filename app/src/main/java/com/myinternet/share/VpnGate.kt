@@ -515,12 +515,17 @@ object VpnGateClient {
     }
 
     private fun dohEndpointsFor(host: String): List<String> {
-        if (host.equals(VPNGATE_HOST, ignoreCase = true)) return DOH_ENDPOINTS
-        return listOf(
+        val preferred = try {
+            DohSettings.queryUrl(host, App.instance)
+        } catch (_: Throwable) {
+            null
+        }
+        val base = if (host.equals(VPNGATE_HOST, ignoreCase = true)) DOH_ENDPOINTS else listOf(
             "https://1.1.1.1/dns-query?name=$host&type=A",
             "https://dns.google/resolve?name=$host&type=A",
             "https://223.5.5.5/resolve?name=$host&type=A"
         )
+        return (listOfNotNull(preferred) + base).distinct()
     }
 
     private fun isVpnGateHost(host: String): Boolean =

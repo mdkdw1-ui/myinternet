@@ -104,7 +104,7 @@ class WireGuardService : Service() {
                         return@execute
                     }
                     val rawConf = f.readText()
-                    val finalConf = FirewallManager.applyToWireGuardConfig(this, rawConf)
+                    val finalConf = SplitTunnelManager.applyToWireGuardConfig(this, rawConf)
                     val cfg = ByteArrayInputStream(finalConf.toByteArray(Charsets.UTF_8)).use {
                         Config.parse(it)
                     }

@@ -308,4 +308,42 @@ object UiKit {
         }
         return column to value
     }
+
+    /**
+     * v1.31: 입체 다크 글래스 패널 — 어두운 청록 그라디언트 + 유리 테두리 + 깊은 그림자.
+     * HUD·서버 대시보드·하단 탭바처럼 “고급” 느낌이 필요한 곳에 쓴다.
+     */
+    fun glassCard(
+        ctx: Context,
+        radiusDp: Float = 22f,
+        soft: Boolean = false,
+        paddingDp: Float = 16f,
+        elevationDp: Float = 7f
+    ): LinearLayout {
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassDrawable(ctx, radiusDp, soft)
+            elevation = dp(ctx, elevationDp).toFloat()
+            clipToOutline = false
+            setPadding(dp(ctx, paddingDp), dp(ctx, paddingDp - 1f), dp(ctx, paddingDp), dp(ctx, paddingDp))
+        }
+    }
+
+    /** 입체 다크 글래스 배경 그라디언트(위쪽 하이라이트 보더 포함). */
+    fun glassDrawable(ctx: Context, radiusDp: Float = 22f, soft: Boolean = false): GradientDrawable {
+        val colors = UiTheme.glassGradient(soft)
+        return GradientDrawable(GradientDrawable.Orientation.TL_BR, colors).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(ctx, radiusDp).toFloat()
+            setStroke(dp(ctx, 1f), UiTheme.GLASS_STROKE)
+        }
+    }
+
+    /** v1.31: 금유리 위 보조 패널(이미 glassCard 안에 놓는 반투명 박스). */
+    fun glassInner(ctx: Context, radiusDp: Float = 14f): LinearLayout {
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(ctx, radiusDp, 0x33000000, 1f, 0x26FFFFFF)
+        }
+    }
 }

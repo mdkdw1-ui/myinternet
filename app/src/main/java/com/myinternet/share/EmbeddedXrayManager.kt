@@ -502,7 +502,8 @@ object EmbeddedXrayManager {
     fun buildXrayConfigJson(
         rawInput: String,
         socksPort: Int = DEFAULT_SOCKS_PORT,
-        filesDir: File? = null
+        filesDir: File? = null,
+        dohServers: List<String>? = null
     ): String {
         val trimmed = rawInput.trim()
         if (trimmed.startsWith("{")) {
@@ -514,7 +515,7 @@ object EmbeddedXrayManager {
             if (root.optJSONObject("log") == null) {
                 root.put("log", buildLogConfig(filesDir))
             }
-            applyDnsAndQuicFix(root, blockQuic = usesVisionOrHysteria(root))
+            applyDnsAndQuicFix(root, blockQuic = usesVisionOrHysteria(root), dohServers = dohServers)
             return root.toString()
         }
 
@@ -552,7 +553,7 @@ object EmbeddedXrayManager {
                 .put("port", "1-65535")
                 .put("outboundTag", "proxy")
         )
-        root.put("dns", buildDnsConfig())
+        root.put("dns", buildDnsConfig(dohServers))
         root.put(
             "routing",
             JSONObject()
@@ -582,11 +583,16 @@ object EmbeddedXrayManager {
      *    경로만 쓰게 한다.
      *  · HTTPS(SVCB) 질의는 코어 기본값(nonIPQuery=reject)대로 빈 응답을 준다 — 타임아웃 없음.
      */
-    private fun buildDnsConfig(): JSONObject {
+    private fun buildDnsConfig(dohServers: List<String>? = null): JSONObject {
+        val servers = JSONArray()
+        val list = (dohServers?.filter { it.isNotBlank() }?.ifEmpty { null } ?: DEFAULT_DOH_SERVERS).distinct()
+        for (s in list) servers.put(s)
         return JSONObject()
-            .put("servers", JSONArray().put("1.1.1.1").put("8.8.8.8"))
+            .put("servers", servers)
             .put("queryStrategy", "UseIPv4")
     }
+
+    private val DEFAULT_DOH_SERVERS = listOf("1.1.1.1", "8.8.8.8")
 
     /**
      * 모든 내장 우회 프로필 공통 라우팅 앞머리.
@@ -623,8 +629,8 @@ object EmbeddedXrayManager {
     }
 
     /** 직접 넣은 Xray JSON 프로필에도 같은 DNS·QUIC 수정을 건다(이미 있으면 건드리지 않는다). */
-    private fun applyDnsAndQuicFix(root: JSONObject, blockQuic: Boolean) {
-        if (root.optJSONObject("dns") == null) root.put("dns", buildDnsConfig())
+    private fun applyDnsAndQuicFix(root: JSONObject, blockQuic: Boolean, dohServers: List<String>? = null) {
+        if (root.optJSONObject("dns") == null) root.put("dns", buildDnsConfig(dohServers))
 
         val outbounds = root.optJSONArray("outbounds")
             ?: JSONArray().also { root.put("outbounds", it) }

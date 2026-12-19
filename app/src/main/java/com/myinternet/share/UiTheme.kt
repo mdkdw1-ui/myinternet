@@ -48,6 +48,21 @@ object UiTheme {
     const val HERO_CHIP_BG = 0x33000000
     const val HERO_BUTTON_BG = 0x26000000
 
+    // ── v1.31: 다크 글래스 HUD · 하단 탭바 팔레트 ───────────────────────
+    const val GLASS_TOP = 0xFF0C1A2B.toInt()
+    const val GLASS_BOTTOM = 0xFF16324A.toInt()
+    const val GLASS_SOFT_TOP = 0xFF12283E.toInt()
+    const val GLASS_SOFT_BOTTOM = 0xFF1B3B58.toInt()
+    const val GLASS_STROKE = 0x40FFFFFF
+    const val GLASS_TEXT = 0xFFFFFFFF.toInt()
+    const val GLASS_TEXT_DIM = 0xE6FFFFFF.toInt()
+    const val GLASS_ACCENT = 0xFF6BF0E0.toInt()
+    const val NAV_TOP = 0xFF0A1624.toInt()
+    const val NAV_BOTTOM = 0xFF10283C.toInt()
+    const val NAV_TEXT = 0xFFD7E3EE.toInt()
+    const val NAV_ACTIVE_TOP = 0xFF0E6E73.toInt()
+    const val NAV_ACTIVE_BOTTOM = 0xFF0B4F5C.toInt()
+
     // ── 칩 / 배지 토큰 ──────────────────────────────────────────────────
     const val CHIP_BG = 0xFFE7EDF4.toInt()
     const val CHIP_FG = 0xFF0B4F5C.toInt()
@@ -89,6 +104,23 @@ object UiTheme {
 
     /** 연결 중일 때만 점을 깜빡여 진행 중임을 보여준다. */
     fun tonePulses(tone: HeroTone): Boolean = tone == HeroTone.CONNECTING
+
+    /** v1.31: 연결된 상태에서 천천히 숨쉬는 펄스(글로우)를 줄 톤. */
+    fun toneBreathes(tone: HeroTone): Boolean = when (tone) {
+        HeroTone.CONNECTED, HeroTone.TEMP_VPN, HeroTone.WIREGUARD, HeroTone.SERVER -> true
+        else -> false
+    }
+
+    /** v1.31: 다크 글래스 패널 그라디언트(위 → 아래). */
+    fun glassGradient(soft: Boolean = false): IntArray =
+        if (soft) intArrayOf(GLASS_SOFT_TOP, GLASS_SOFT_BOTTOM)
+        else intArrayOf(GLASS_TOP, GLASS_BOTTOM)
+
+    /** v1.31: 하단 탭바 금유리 그라디언트. */
+    fun navGradient(): IntArray = intArrayOf(NAV_TOP, NAV_BOTTOM)
+
+    /** v1.31: 선택된 탭 알약 그라디언트. */
+    fun navActiveGradient(): IntArray = intArrayOf(NAV_ACTIVE_TOP, NAV_ACTIVE_BOTTOM)
 
     /** 속도 등급 배지 색: (배경, 글자). */
     fun gradeColors(grade: VpnSpeedGrade): Pair<Int, Int> = when (grade) {

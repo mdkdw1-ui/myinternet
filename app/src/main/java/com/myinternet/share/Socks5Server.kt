@@ -59,7 +59,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
     fun diagSummary(): String {
         val rem = (dohCooldownUntil - System.currentTimeMillis()).coerceAtLeast(0L)
-        return "healthy=${isHealthy()} port=$boundPort active=${activeConnections.get()}(tcp=${activeTcp.get()},udp=${activeUdp.get()}) dohFail=$dohFailCount dohCooldownMs=$rem"
+        val dohLabel = try { DohSettings.shortLabel(App.instance) } catch (_: Throwable) { "Cloudflare" }
+        return "healthy=${isHealthy()} port=$boundPort active=${activeConnections.get()}(tcp=${activeTcp.get()},udp=${activeUdp.get()}) doh=$dohLabel dohFail=$dohFailCount dohCooldownMs=$rem"
     }
 
     fun clearDnsCache() {
@@ -214,8 +215,12 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         }
         var conn: HttpsURLConnection? = null
         return try {
-            val q = URLEncoder.encode(host, "UTF-8")
-            val url = URL("https://1.1.1.1/dns-query?name=$q&type=A")
+            val urlText = try {
+                DohSettings.queryUrl(host, App.instance)
+            } catch (_: Throwable) {
+                DohPresets.queryUrl(DohPresets.DEFAULT_ID, null, host)
+            }
+            val url = URL(urlText)
             val c = (url.openConnection() as HttpsURLConnection).apply {
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/dns-json")
@@ -229,18 +234,11 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 return emptyList()
             }
             val body = c.inputStream.bufferedReader().use { it.readText() }
-            val json = org.json.JSONObject(body)
-            val answers = json.optJSONArray("Answer") ?: return emptyList()
             val out = ArrayList<InetAddress>()
-            for (idx in 0 until answers.length()) {
-                val obj = answers.optJSONObject(idx) ?: continue
-                if (obj.optInt("type", -1) != 1) continue
-                val ip = obj.optString("data", "").trim()
-                if (ip.isNotEmpty() && isIpLiteral(ip)) {
-                    try {
-                        out.add(InetAddress.getByName(ip))
-                    } catch (_: Exception) {}
-                }
+            for (ip in DohResponseParser.parseIpv4(body)) {
+                try {
+                    out.add(InetAddress.getByName(ip))
+                } catch (_: Exception) {}
             }
             if (out.isNotEmpty()) {
                 dohFailCount = 0

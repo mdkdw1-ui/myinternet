@@ -44,7 +44,8 @@ object SelfDiagnostics {
             else -> {
                 val configError = try {
                     EmbeddedXrayManager.buildXrayConfigJson(
-                        active.uri, EmbeddedXrayManager.DEFAULT_SOCKS_PORT, null
+                        active.uri, EmbeddedXrayManager.DEFAULT_SOCKS_PORT, null,
+                        DohSettings.xrayServers(ctx)
                     )
                     ""
                 } catch (t: Throwable) {
@@ -150,7 +151,29 @@ object SelfDiagnostics {
         )
 
         // 7) 터널 통계(hev 스레드가 살아 있는지)
+        checks.add(
+            DiagCheck(
+                "split", "분할 터널링",
+                if (SplitTunnelManager.isEnabled(ctx)) CheckState.OK else CheckState.SKIP,
+                SplitTunnelManager.summaryText(ctx)
+            )
+        )
+        checks.add(
+            DiagCheck(
+                "doh", "DoH 프리셋",
+                if (FeatureFlags.isEnabled(ctx, FeatureFlags.DNS_ENABLED)) CheckState.OK else CheckState.SKIP,
+                DohSettings.label(ctx)
+            )
+        )
         if (tunnelOn) {
+            val health = BraveVPNService.linkHealth
+            checks.add(
+                DiagCheck(
+                    "health", "연결 헬스",
+                    if (health == LinkHealth.FAILING) CheckState.WARN else CheckState.OK,
+                    "${HealthText.badge(health, ConnectionSettings.isAutoReconnect(ctx))} · ${BraveVPNService.healthSummary()}"
+                )
+            )
             val stats = BraveVPNService.getStatsSafe()
             checks.add(
                 if (stats != null && stats.size >= 4) {

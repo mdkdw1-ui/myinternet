@@ -10,21 +10,28 @@ enum class TempGradeFilter(val label: String) {
     FAST("빠름"),
     NORMAL("보통"),
     SLOW("느림"),
-    HANDSHAKE("핸드셰이크")
+    HANDSHAKE("핸드셰이크"),
+    FAVORITES("★ 즐겨찾기")
 }
 
-/** 임시 OpenVPN 후보 목록을 등급·핸드셰이크로 거르는 필터. 속도순(원래 순서)은 그대로 유지한다. */
+/** 임시 OpenVPN 후보 목록을 등급·핸드셰이크·즐겨찾기로 거르는 필터. 속도순(원래 순서)은 그대로 유지한다. */
 object TempCandidateFilter {
-    fun matches(p: ServerProbe, filter: TempGradeFilter): Boolean = when (filter) {
+    fun matches(p: ServerProbe, filter: TempGradeFilter): Boolean = matches(p, filter, emptySet())
+
+    fun matches(p: ServerProbe, filter: TempGradeFilter, favorites: Set<String>): Boolean = when (filter) {
         TempGradeFilter.ALL -> true
         TempGradeFilter.FAST -> OpenVpnProbe.speedGradeOf(p) == VpnSpeedGrade.FAST
         TempGradeFilter.NORMAL -> OpenVpnProbe.speedGradeOf(p) == VpnSpeedGrade.NORMAL
         TempGradeFilter.SLOW -> OpenVpnProbe.speedGradeOf(p) == VpnSpeedGrade.SLOW
         TempGradeFilter.HANDSHAKE -> p.handshakeOk
+        TempGradeFilter.FAVORITES -> p.server.id in favorites
     }
 
     fun apply(list: List<ServerProbe>, filter: TempGradeFilter): List<ServerProbe> =
-        if (filter == TempGradeFilter.ALL) list else list.filter { matches(it, filter) }
+        apply(list, filter, emptySet())
+
+    fun apply(list: List<ServerProbe>, filter: TempGradeFilter, favorites: Set<String>): List<ServerProbe> =
+        if (filter == TempGradeFilter.ALL) list else list.filter { matches(it, filter, favorites) }
 
     fun counts(list: List<ServerProbe>): Map<VpnSpeedGrade, Int> =
         VpnSpeedGrade.values().associateWith { g -> list.count { OpenVpnProbe.speedGradeOf(it) == g } }
@@ -35,12 +42,16 @@ object TempCandidateFilter {
         return VpnSpeedGrade.values().joinToString(" · ") { "${it.label} ${c[it] ?: 0}" }
     }
 
-    /** 필터 칩에 붙일 개수(전체 / 핸드셰이크 / 등급별). */
+    /** 필터 칩에 붙일 개수(전체 / 핸드셰이크 / 등급별 / 즐겨찾기). */
     fun filterCount(list: List<ServerProbe>, filter: TempGradeFilter): Int =
+        filterCount(list, filter, emptySet())
+
+    fun filterCount(list: List<ServerProbe>, filter: TempGradeFilter, favorites: Set<String>): Int =
         when (filter) {
             TempGradeFilter.ALL -> list.size
             TempGradeFilter.HANDSHAKE -> list.count { it.handshakeOk }
-            else -> apply(list, filter).size
+            TempGradeFilter.FAVORITES -> list.count { it.server.id in favorites }
+            else -> apply(list, filter, favorites).size
         }
 }
 

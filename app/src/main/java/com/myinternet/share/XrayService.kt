@@ -128,7 +128,8 @@ class XrayService : Service() {
                     EmbeddedXrayManager.buildXrayConfigJson(
                         effectiveUri,
                         EmbeddedXrayManager.DEFAULT_SOCKS_PORT,
-                        filesDir
+                        filesDir,
+                        DohSettings.xrayServers(this@XrayService)
                     )
                 } catch (t: Throwable) {
                     AppLog.e("xray", "설정 생성 실패", t)

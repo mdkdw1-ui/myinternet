@@ -57,6 +57,12 @@ class BraveVPNService : VpnService() {
     @Volatile private var foregroundOk = false
     /** 연결된 지 시각(화면의 유지 시간 표시용). */
     @Volatile private var connectedAtElapsed = 0L
+    /** v1.31: 연결 끊김 감지 워치독 (연속 무응답 시 자동 재연결). */
+    private val healthWatchdog = ConnectionHealthWatchdog(failThreshold = 2, recoverCooldownMs = 60_000L)
+    @Volatile private var healthProbeInFlight = false
+    @Volatile private var statsTick = 0
+    /** v1.31: 터널 세대 번호 — 지연된 복구 Runnable 이 새 터널/종료 후 뒤늦게 실행되지 않게 막는다. */
+    @Volatile private var tunnelEpoch = 0
     /** 다시 붙일 때 쓰는 마지막 접속 호스트(로컬 모드는 항상 127.0.0.1). */
     private var activeHost = "127.0.0.1"
     private val PREFS_NAME = "vpn_prefs"
@@ -170,12 +176,10 @@ class BraveVPNService : VpnService() {
 
         val title = if (mode == "local") "MyInternet · 이 폰 보호 VPN" else "MyInternet VPN"
         val latency = LatencyMonitor.last
-        val content = buildString {
-            append("↓ ").append(SpeedFormat.rate(lastDownRate))
-            append("  ↑ ").append(SpeedFormat.rate(lastUpRate))
-            if (latency.ms > 0) append("  ·  ").append(SpeedFormat.latency(latency.ms))
-        }
-        val subText = "활성: ${flags.toString().trim().ifEmpty { "기본" }}"
+        val content = HudFormat.notificationLine(lastDownRate, lastUpRate, latency.ms, lastStatsRx, lastStatsTx)
+        val healthBadge = HealthText.badge(healthWatchdog.health, ConnectionSettings.isAutoReconnect(this))
+        val subText = "활성: ${flags.toString().trim().ifEmpty { "기본" }}" +
+            if (running) " · $healthBadge" else ""
 
         val stopIntent = Intent(this, BraveVPNService::class.java).setAction("stop")
         val stopPending = PendingIntent.getService(
@@ -283,6 +287,7 @@ class BraveVPNService : VpnService() {
             val filtering = FirewallManager.isEnabled(this) ||
                 FeatureFlags.isEnabled(this, FeatureFlags.ADBLOCK_ENABLED)
             val xrayDirect = mode == "local" && hasProfile && !filtering
+            val routingPlan: AppRoutingPlan
 
             val useBridge = if (mode == "local") {
                 !xrayDirect
@@ -300,12 +305,13 @@ class BraveVPNService : VpnService() {
                 // 로컬 보호 모드(브리지·직결 모두)에서는 본 앱만 제외하고 나머지 앱이 터널을 탄다.
                 // 직결에서도 내장 코어가 이 앱 프로세스 안에서 돌기 때문에, 이 앱을 VPN 예외로 두지 않으면
                 // 코어의 서버 연결이 다시 터널로 들어가는 루프가 생긴다.
-                builder.addDisallowedApplication(packageName)
+                // v1.31: 방화벽 + 분할 터널링(앱별 우회 제외/선택 앱만) 정책을 한 번에 적용한다.
+                routingPlan = SplitTunnelManager.applyToVpnBuilder(this, builder, localOrBridge = true)
             } else {
                 // 핫스팟 클라이언트 정적 모드(항상 차단/허용)에서는 VpnService.Builder로 적용
-                FirewallManager.applyToVpnBuilder(this, builder)
+                // v1.31: 방화벽 + 분할 터널링을 합친 계획을 적용한다.
+                routingPlan = SplitTunnelManager.applyToVpnBuilder(this, builder, localOrBridge = false)
             }
-
             // 내장 우회 코어는 이 앱 프로세스 안에서 돌기 때문에, 위에서 이 앱을 VPN 예외로 두면
             // 코어의 서버 연결(및 로컬 SOCKS5)이 터널로 다시 들어가는 루프가 생기지 않는다.
             if (XrayService.isCoreAlive()) {
@@ -409,6 +415,7 @@ class BraveVPNService : VpnService() {
             }
             started = true
             running = true
+            tunnelEpoch++
             directLocalActive = xrayDirect
             currentActiveMode = mode
             activeHost = host
@@ -433,11 +440,16 @@ class BraveVPNService : VpnService() {
             AppLog.i(
                 "vpn",
                 "터널 시작: host=$targetHost:$targetPort mode=$mode 직결=$xrayDirect mtu=1420 " +
-                    "fw=${FirewallManager.summaryText(this)}"
+                    "fw=${FirewallManager.summaryText(this)} split=${routingPlan.summary()}"
             )
             startStats(host, mode)
             // 이후 Wi-Fi 가 끊겼다 다시 붙거나 다른 망으로 바뀌면 자동으로 다시 붙인다.
             registerNetworkWatch()
+            // v1.31: 연결 끊김 감지를 위한 워치독 상태 초기화(첫 15초 뒤 첫 헬스 프로브).
+            healthWatchdog.reset()
+            healthProbeInFlight = false
+            statsTick = 0
+            health(LinkHealth.UNKNOWN)
         } catch (t: Throwable) {
             lastError = t.message ?: t.javaClass.simpleName
             AppLog.e("vpn", "터널 시작 실패", t)
@@ -632,6 +644,7 @@ class BraveVPNService : VpnService() {
                     val sleptAt = SystemClock.elapsedRealtime()
                     Thread.sleep(3000)
                     if (!running) break
+                    statsTick++
                     // 3초 주기인데 더 크게 벌어졌다면 프로세스가 절전으로 멈췄다가 깨어난 것이다.
                     // 그동안 서버 쪽 소켓이 죽었을 수 있으므로 새 소켓으로 다시 붙인다.
                     val frozenMs = SystemClock.elapsedRealtime() - sleptAt
@@ -677,10 +690,77 @@ class BraveVPNService : VpnService() {
                         refreshNotification()
                         AppLog.i("hev", "통계 tx=${s[1]}B rx=${s[3]}B")
                     }
+
+                    // v1.31: 15초(3초×5틱)마다 실제 SOCKS 경로로 지연 헬스 프로브를 돌린다.
+                    //   연속 2회 무응답이면 '끊김 의심' → 자동 재연결(코어 재시작 또는 터널 재생성).
+                    //   프로브는 별도 스레드에서 돌려 통계·알림 갱신을 막지 않는다.
+                    if (statsTick % 5 == 0 && !healthProbeInFlight) {
+                        healthProbeInFlight = true
+                        thread(isDaemon = true, name = "vpn-health") healthLoop@{
+                            try {
+                                if (!running) return@healthLoop
+                                val target = healthProbeTarget(host, mode)
+                                val sample = LatencyProbe.viaSocks(
+                                    target.first, target.second,
+                                    timeoutMs = HEALTH_PROBE_TIMEOUT_MS
+                                )
+                                if (!running) return@healthLoop
+                                val now = SystemClock.elapsedRealtime()
+                                val decision = healthWatchdog.onProbe(sample.ms > 0, sample.ms, now)
+                                health(decision.health)
+                                if (sample.ms > 0) {
+                                    LatencyMonitor.report(sample)
+                                }
+                                if (decision.consecutiveFailures > 0) {
+                                    AppLog.i(
+                                        "vpn",
+                                        "헬스 프로브 실패(${target.first}:${target.second}) ${sample.detail} " +
+                                            "→ ${decision.health.label} (연속 ${decision.consecutiveFailures}회)"
+                                    )
+                                }
+                                if (decision.shouldRecover) {
+                                    if (ConnectionSettings.isAutoReconnect(this@BraveVPNService)) {
+                                        AppLog.e("vpn", decision.reason)
+                                        mainHandler.post {
+                                            if (running) scheduleHealthRecovery(decision.reason)
+                                        }
+                                    } else {
+                                        AppLog.i("vpn", "끊김 의심이지만 자동 재연결 설정이 꺼져 있어 기다립니다")
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                AppLog.e("vpn", "헬스 프로브 예외", t)
+                            } finally {
+                                healthProbeInFlight = false
+                            }
+                        }
+                    }
                 }
             } catch (_: InterruptedException) {
             } catch (_: Throwable) {}
         }
+    }
+
+    /** 헬스 프로브가 거쳐 갈 SOCKS5 주소: 지금 실제 경로. */
+    private fun healthProbeTarget(host: String, mode: String): Pair<String, Int> {
+        if (mode == "local") {
+            val ls = localSocks
+            if (ls != null && ls.isHealthy() && ls.boundPort > 0) return "127.0.0.1" to ls.boundPort
+            return EmbeddedXrayManager.DEFAULT_SOCKS_HOST to EmbeddedXrayManager.DEFAULT_SOCKS_PORT
+        }
+        return host to ServerService.PORT
+    }
+
+    /** 워치독이 끊김을 감지했을 때: 기반 망 집합과 무관하게 작업 스레드에서 복구한다. */
+    private fun scheduleHealthRecovery(reason: String) {
+        if (!running) return
+        val epoch = tunnelEpoch
+        mainHandler.postDelayed({
+            if (!running || epoch != tunnelEpoch) return@postDelayed
+            thread(isDaemon = true, name = "vpn-health-recover") {
+                if (running && epoch == tunnelEpoch) recoverAfterNetworkChange(reason)
+            }
+        }, 1200L)
     }
 
     /**
@@ -698,6 +778,7 @@ class BraveVPNService : VpnService() {
         statsThread?.interrupt()
         statsThread = null
         running = false
+        tunnelEpoch++
         directLocalActive = false
         currentActiveMode = ""
         activeHostText = ""
@@ -705,6 +786,12 @@ class BraveVPNService : VpnService() {
         lastDownRate = 0L
         lastUpRate = 0L
         lastStatsAt = 0L
+        lastStatsTx = 0L
+        lastStatsRx = 0L
+        healthProbeInFlight = false
+        statsTick = 0
+        healthWatchdog.reset()
+        health(LinkHealth.UNKNOWN)
         LatencyMonitor.reset()
         if (started) {
             started = false
@@ -748,6 +835,32 @@ class BraveVPNService : VpnService() {
 
         /** 이 폰 보호 VPN 이 브리지·자바 SOCKS5 없이 hev → 127.0.0.1:10808 로 직결 중인지. */
         @Volatile var directLocalActive = false
+
+        /** v1.31: 연결 헬스 상태(화면 HUD 표시용). */
+        @Volatile var linkHealth: LinkHealth = LinkHealth.UNKNOWN
+            private set
+
+        private fun health(value: LinkHealth) {
+            linkHealth = value
+        }
+
+        /** v1.31: 마지막 헬스 프로브 지연(ms). 0 이하 = 실패/측정 전. */
+        fun healthLatencyMs(): Int = instance?.healthWatchdog?.lastLatencyMs ?: 0
+
+        /** v1.31: 누적 전송량 (rxBytes, txBytes) — HUD 표시용. */
+        fun totals(): Pair<Long, Long> {
+            val s = getStatsSafe() ?: return 0L to 0L
+            return if (s.size >= 4) s[3].coerceAtLeast(0L) to s[1].coerceAtLeast(0L) else 0L to 0L
+        }
+
+        /** v1.31: 연결 끊김 감지 워치독 상태 요약(진단·로그용). */
+        fun healthSummary(): String {
+            val svc = instance ?: return "vpn=off"
+            val wd = svc.healthWatchdog
+            return "health=${wd.health.name} fail=${wd.consecutiveFailures} latency=${wd.lastLatencyMs}ms"
+        }
+
+        private const val HEALTH_PROBE_TIMEOUT_MS = 3500
 
         /** 화면표시용: 현재 연결 상대(로컬 모드는 127.0.0.1). */
         @Volatile var activeHostText: String = ""

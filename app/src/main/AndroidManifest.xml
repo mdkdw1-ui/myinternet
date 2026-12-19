@@ -50,6 +50,10 @@
             android:name=".FirewallActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".SplitTunnelActivity"
+            android:exported="false" />
+
         <service
             android:name=".ServerService"
             android:exported="false"
