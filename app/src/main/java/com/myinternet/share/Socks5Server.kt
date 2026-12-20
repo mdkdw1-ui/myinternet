@@ -25,6 +25,9 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     private val dnsStripes = Array(64) { Any() }
     private val negDnsCache = ConcurrentHashMap<String, Long>()
     private val errLogThrottle = ConcurrentHashMap<String, Long>()
+    /** v1.35: UDP 전송 실패·TCP 성공 진단 로그를 15초에 한 번만 남기는 스로틀. */
+    private val udpErrThrottle = DiagLogThrottle()
+    private val tcpOkThrottle = DiagLogThrottle()
     @Volatile private var running = false
     @Volatile private var dohFailCount = 0
     @Volatile private var dohCooldownUntil = 0L
@@ -69,8 +72,24 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         }
         negDnsCache.clear()
         errLogThrottle.clear()
+        udpErrThrottle.clear()
+        tcpOkThrottle.clear()
         dohFailCount = 0
         dohCooldownUntil = 0L
+    }
+
+    /**
+     * v1.35: UDP send 실패를 15초 간격으로 AppLog.e("srv", ...) 와 최근 이벤트에 남긴다.
+     *  기존에는 `catch (_: Exception) { continue }` 로 완전히 묵혀 서버 로그만으로는
+     *  UDP 릴레이 장애(ENETUNREACH·라우팅 없음 등)를 파악할 수 없었다.
+     */
+    private fun logUdpSendFailure(kind: String, target: String, e: Exception) {
+        val key = "$kind:$target:${e.javaClass.simpleName}"
+        if (!udpErrThrottle.shouldLog(key)) return
+        val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+        val msg = "UDP 전송 실패($kind) $target $detail"
+        recordEvent(msg)
+        AppLog.e("srv", msg)
     }
 
     private companion object {
@@ -416,10 +435,12 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
         var r: Socket? = null
         var err: Exception? = null
+        var viaLabel = ""
         val startTime = System.currentTimeMillis()
         if (useUpstream) {
             val upHost = UpstreamProxyManager.getHost(App.instance)
             val upPort = UpstreamProxyManager.getPort(App.instance)
+            viaLabel = "업스트림 $upHost:$upPort"
             try {
                 r = connectViaUpstream(upHost, upPort, targetHost, dport)
             } catch (e: Exception) {
@@ -470,6 +491,11 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         activeTcp.incrementAndGet()
         activeSockets.add(rs)
         try {
+            // v1.35: 같은 목적지 성공 진단은 15초에 한 번만 남긴다(정상 동작도 로그로 확인 가능하게).
+            if (tcpOkThrottle.shouldLog("tcp-ok:$targetHost:$dport")) {
+                val via = if (useUpstream) viaLabel else "직접 ${rs.inetAddress?.hostAddress}"
+                AppLog.i("srv", "CONNECT 성공 $targetHost:$dport ($via, ${System.currentTimeMillis() - startTime}ms)")
+            }
             c.soTimeout = TCP_IDLE_TIMEOUT_MS
             reply(o, 0)
             val remoteEndedCleanly = AtomicBoolean(false)
@@ -555,6 +581,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
         val clientAddr: InetAddress = c.inetAddress
         val lastActive = AtomicLong(System.currentTimeMillis())
+        recordEvent("UDP_ASSOCIATE 시작 ${clientAddr.hostAddress} → 릴레이 포트 ${us.localPort}")
+        AppLog.i("srv", "UDP_ASSOCIATE 시작 client=${clientAddr.hostAddress} relay=${us.localPort}")
         thread(isDaemon = true) {
             val hdr = 22
             val buf = ByteArray(65535 + hdr)
@@ -630,7 +658,11 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.address = dst
                         sp.port = dp
                         // 한 목적지로의 전송 실패(라우팅 없음 등)가 UDP 릴레이 전체를 죽이지 않게 한다.
-                        try { us.send(sp) } catch (_: Exception) { continue }
+                        // v1.35: 완전 무음 대신 15초 스로틀로 'UDP 전송 실패'를 남긴다.
+                        try { us.send(sp) } catch (e: Exception) {
+                            logUdpSendFailure("목적지", "${dst.hostAddress}:$dp", e)
+                            continue
+                        }
                     } else if (clientPort != -1) {
                         val a = p.address.address
                         val hl = 4 + a.size + 2
@@ -644,7 +676,10 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(buf, st, hl + len)
                         sp.address = clientAddr
                         sp.port = clientPort
-                        try { us.send(sp) } catch (_: Exception) { continue }
+                        try { us.send(sp) } catch (e: Exception) {
+                            logUdpSendFailure("클라이언트", "${clientAddr.hostAddress}:$clientPort", e)
+                            continue
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -653,6 +688,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 try { us.close() } catch (_: Exception) {}
                 // UDP 릴레이 종료 시 TCP 제어 소켓도 즉시 닫아 세마포어/스레드 누수 방지
                 try { c.close() } catch (_: Exception) {}
+                AppLog.i("srv", "UDP_ASSOCIATE 종료 relay=${us.localPort} active=${activeUdp.get()}")
             }
         }
         try {
@@ -829,7 +865,11 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(forwardBuf, 0, forwardLen)
                         sp.address = upRelayAddr
                         sp.port = rbndPort
-                        try { upUs.send(sp) } catch (_: Exception) { continue }
+                        // v1.35: 업스트림 UDP 전송 실패도 무음으로 묵히지 않는다.
+                        try { upUs.send(sp) } catch (e: Exception) {
+                            logUdpSendFailure("업스트림", "${upRelayAddr.hostAddress}:$rbndPort", e)
+                            continue
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -885,7 +925,10 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(outBuf, 0, outLen)
                         sp.address = clientAddr
                         sp.port = cPort
-                        try { us.send(sp) } catch (_: Exception) { continue }
+                        try { us.send(sp) } catch (e: Exception) {
+                            logUdpSendFailure("클라이언트", "${clientAddr.hostAddress}:$cPort", e)
+                            continue
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {

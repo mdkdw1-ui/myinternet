@@ -34,6 +34,24 @@ object LocalHotspot {
             onDone(false)
             return
         }
+        // v1.35: 핫스팟 서버를 켜는 폰은 원격 클라이언트(udp/tcp) VPN 을 동시에 쓰지 않는다.
+        //   원격 클라이언트가 프로세스 기본 망을 Wi-Fi 로 고정하면 서버 SOCKS5 업스트림이
+        //   ENETUNREACH 로 죽기 때문이다. 켜져 있으면 먼저 끄고 망 고정을 해제한다.
+        //   (local 보호 VPN 은 핫스팟 서버와 독립이므로 유지)
+        try {
+            val decision = ServerClientGuardPolicy.evaluateServerStart(
+                BraveVPNService.running, BraveVPNService.currentActiveMode
+            )
+            if (decision.stopRemoteClient) {
+                AppLog.i("hotspot", ServerClientGuardPolicy.serverStartStopLog(BraveVPNService.currentActiveMode))
+                try { ctx.stopService(android.content.Intent(ctx, BraveVPNService::class.java)) } catch (_: Throwable) {}
+            }
+            (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager)
+                ?.bindProcessToNetwork(null)
+            AppLog.i("hotspot", ServerClientGuardPolicy.SERVER_UNBIND_LOG)
+        } catch (t: Throwable) {
+            AppLog.e("hotspot", "로컬 핫스팟 시작 전 원격 클라이언트 정리 실패", t)
+        }
         isStarting = true
         stopRequested = false
         val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager

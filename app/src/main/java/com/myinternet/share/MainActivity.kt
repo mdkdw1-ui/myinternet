@@ -738,9 +738,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.34"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.35"
         } catch (_: Throwable) {
-            "1.34"
+            "1.35"
         }
     }
 
@@ -1536,11 +1536,33 @@ class MainActivity : Activity() {
         requestVpnPermissionAndStart("127.0.0.1")
     }
 
+    /**
+     * v1.35: 핫스팟 서버(ServerService 또는 LocalHotspot)가 실행 중이면 원격 클라이언트(udp/tcp)
+     * 연결을 시작하지 않고 토스트·AppLog·상태 문구로 안내한다.
+     * 서버 폰에서 클라이언트 VPN 이 함께 켜지면 bindProcessToNetwork(wifiNet) 이 서버 업스트림까지
+     * Wi-Fi 에 묶어 ENETUNREACH 가 나므로, 서버 폰에서는 서버만 켜 두게 한다.
+     * 로컬 보호 VPN(mode=local)은 서버와 독립이므로 이 가드를 적용하지 않는다.
+     */
+    private fun blockRemoteClientIfServerActive(mode: String): Boolean {
+        val decision = ServerClientGuardPolicy.evaluateClientStart(
+            mode, ServerService.running, LocalHotspot.isActive()
+        )
+        if (decision.allowed) return false
+        val message = decision.message ?: ServerClientGuardPolicy.BLOCK_MESSAGE
+        AppLog.e("ui", ServerClientGuardPolicy.clientBlockLog(mode, decision.blockedBy))
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        updateStatus("클라이언트 차단", message, Color.RED)
+        refresh()
+        return true
+    }
+
     private fun connectClientMode(mode: String) {
         if (WireGuardService.running) {
             Toast.makeText(this, "WireGuard를 먼저 끄세요.", Toast.LENGTH_SHORT).show()
             return
         }
+        // v1.35: 핫스팟 서버 실행 중에는 원격 클라이언트(udp/tcp) 시작을 막는다.
+        if (blockRemoteClientIfServerActive(mode)) return
 
         val rawHost = hostEt.text.toString().trim()
         // v1.34: 빈칸·FALLBACK 뿐 아니라 핫스팟 서브넷과 다른 사설 IP 도 현재 Wi-Fi 기준으로 교정
@@ -1634,6 +1656,9 @@ class MainActivity : Activity() {
                 updateStatus("대기 중", "서버 중지됨", Color.parseColor("#333333"))
             }
         } else {
+            // v1.35: 서버를 시작하기 전에 원격 클라이언트 VPN(udp/tcp)이 켜져 있으면 먼저 끄고
+            //   프로세스 기본 망 고정을 해제한다(local 보호 VPN 은 그대로 둠).
+            prepareServerStart()
             updateStatus("서버 시작 중...", "핫스팟 활성화 중", Color.parseColor("#F57C00"))
             LocalHotspot.start(
                 this,
@@ -1677,6 +1702,37 @@ class MainActivity : Activity() {
             }
         }
         refresh()
+    }
+
+    /**
+     * v1.35: 핫스팟 서버를 시작하기 전 준비.
+     *  · 실행 중인 원격 클라이언트 VPN(udp/tcp)은 먼저 중지한다(로컬 보호 VPN local 은 유지).
+     *  · 예약·권한 대기 중인 원격 클라이언트 시작도 취소한다.
+     *  · 프로세스 기본 망 고정을 해제(bindProcessToNetwork(null))해 서버 SOCKS5 업스트림이
+     *    절대 Wi-Fi 에 묶이지 않게 한다.
+     */
+    private fun prepareServerStart() {
+        val decision = ServerClientGuardPolicy.evaluateServerStart(
+            BraveVPNService.running, BraveVPNService.currentActiveMode
+        )
+        if (decision.stopRemoteClient) {
+            AppLog.i("ui", ServerClientGuardPolicy.serverStartStopLog(BraveVPNService.currentActiveMode))
+            Toast.makeText(this, "클라이언트 VPN을 끄고 핫스팟 서버를 시작합니다.", Toast.LENGTH_SHORT).show()
+            stopClientSafely(silent = true)
+        }
+        if (isConnecting && ServerClientGuardPolicy.isRemoteClientMode(selectedMode)) {
+            isConnecting = false
+            pendingHost = ""
+            pendingNetwork = null
+            vpnStartGate.cancel()
+            pendingVpnStart = false
+            uiHandler.removeCallbacks(timeoutRunnable)
+        }
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                ?.bindProcessToNetwork(null)
+            AppLog.i("ui", ServerClientGuardPolicy.SERVER_UNBIND_LOG)
+        } catch (_: Throwable) {}
     }
 
     private fun startWireGuard() {
@@ -1818,6 +1874,8 @@ class MainActivity : Activity() {
 
     private fun requestVpnPermissionAndStart(host: String) {
         if (isConnecting) return
+        // v1.35: 지연 시작·권한 대기·설정 재적용 등 모든 경로의 중앙 관문 — 서버 실행 중이면 원격 클라이언트 차단.
+        if (blockRemoteClientIfServerActive(selectedMode)) return
         vpnStartGate.cancel()
         pendingVpnStart = false
         isConnecting = true
@@ -1855,6 +1913,12 @@ class MainActivity : Activity() {
     }
 
     private fun startVpn(host: String) {
+        // v1.35: 서비스 시작 최종 관문 — 서버 실행 중이면 원격 클라이언트 VPN 서비스를 시작하지 않는다.
+        if (blockRemoteClientIfServerActive(selectedMode)) {
+            isConnecting = false
+            uiHandler.removeCallbacks(timeoutRunnable)
+            return
+        }
         try {
             isConnecting = false
             uiHandler.removeCallbacks(timeoutRunnable)

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -26,6 +27,22 @@ class ServerService : Service() {
         }
 
         AppLog.i("srv", "ServerService onStartCommand")
+        try {
+            // v1.35: Socks5Server 를 띄우기 전에 원격 클라이언트 VPN(udp/tcp)이 켜져 있으면 먼저 끄고
+            //   프로세스 기본 망 고정을 해제한다. 같은 프로세스에 남은 bindProcessToNetwork(wifi) 때문에
+            //   서버 업스트림이 ENETUNREACH 로 쫄지 않게 한다. (local 보호 VPN 은 그대로 둠)
+            val decision = ServerClientGuardPolicy.evaluateServerStart(
+                BraveVPNService.running, BraveVPNService.currentActiveMode
+            )
+            if (decision.stopRemoteClient) {
+                AppLog.i("srv", ServerClientGuardPolicy.serverStartStopLog(BraveVPNService.currentActiveMode))
+                try { stopService(Intent(this, BraveVPNService::class.java)) } catch (_: Throwable) {}
+            }
+            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)?.bindProcessToNetwork(null)
+            AppLog.i("srv", ServerClientGuardPolicy.SERVER_UNBIND_LOG)
+        } catch (t: Throwable) {
+            AppLog.e("srv", "서버 시작 전 원격 클라이언트 정리 실패", t)
+        }
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(

@@ -238,16 +238,17 @@ class V134ServerIpAndAutoFindTest {
         .firstOrNull { it.isFile }
 
     @Test
-    fun versionIsBumpedTo134AndCode17() {
+    fun versionIsBumpedTo135AndCode18() {
         val g = buildGradle()
         assertNotNull("build.gradle.kts 를 찾을 수 없습니다", g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 17"))
-        assertTrue(src.contains("versionName = \"1.34\""))
+        assertTrue(src.contains("versionCode = 18"))
+        assertTrue(src.contains("versionName = \"1.35\""))
         val main = source("MainActivity.kt")!!.readText()
         assertFalse(main.contains("?: \"1.33\""))
-        assertTrue(main.contains("?: \"1.34\""))
-        assertTrue(main.contains("\"1.34\""))
+        assertFalse(main.contains("?: \"1.34\""))
+        assertTrue(main.contains("?: \"1.35\""))
+        assertTrue(main.contains("\"1.35\""))
     }
 
     @Test

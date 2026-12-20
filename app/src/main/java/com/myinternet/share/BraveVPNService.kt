@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.widget.Toast
 import hev.htproxy.TProxyService
 import java.io.File
 import java.net.Inet4Address
@@ -112,6 +113,19 @@ class BraveVPNService : VpnService() {
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val mode = intent?.getStringExtra("mode") ?: prefs.getString(KEY_MODE, "udp") ?: "udp"
+
+        // v1.35: 핫스팟 서버(ServerService·LocalHotspot)가 실행 중이면 원격 클라이언트(udp/tcp)는
+        //   절대 시작하지 않는다. 같은 프로세스에서 서버 SOCKS5 와 클라이언트 VPN 이 함께 돌면
+        //   bindProcessToNetwork(wifiNet) 이 서버 업스트림까지 Wi-Fi 로 묶어 ENETUNREACH 가 난다.
+        //   로컬 보호 VPN(mode=local)은 핫스팟 서버와 독립이므로 그대로 허용한다.
+        val blockDecision = ServerClientGuardPolicy.evaluateClientStart(
+            mode, ServerService.running, LocalHotspot.isActive()
+        )
+        if (!blockDecision.allowed) {
+            blockRemoteClientStart(mode, blockDecision)
+            return START_NOT_STICKY
+        }
+
         promoteForeground(mode)
         if (!foregroundOk) {
             // Android 12+ 백그라운드 제한 등으로 상태 표시줄을 못 잡으면, 터널을 만들지 않고 바로 정리한다.
@@ -147,6 +161,32 @@ class BraveVPNService : VpnService() {
 
         startTunnel(host, mode)
         return START_STICKY
+    }
+
+    /**
+     * v1.35: 서버 실행 중 원격 클라이언트 시작을 막고, 토스트·AppLog·lastError 로 안내한다.
+     * 터널 락을 이미 잡은 곳(startTunnelLocked)에서도 부르지 않도록 락은 stopTunnel() 안에서만 잡는다.
+     */
+    private fun blockRemoteClientStart(mode: String, decision: ClientStartDecision) {
+        val message = decision.message ?: ServerClientGuardPolicy.BLOCK_MESSAGE
+        lastError = message
+        AppLog.e("vpn", ServerClientGuardPolicy.clientBlockLog(mode, decision.blockedBy))
+        mainHandler.post {
+            try {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) {}
+        }
+        stopTunnel()
+        try {
+            // startForegroundService() 로 들어온 경우 5초 안에 startForeground() 를 부르지 않으면
+            // 시스템이 앱을 죽일 수 있어(특히 삼성 기기), 잠깐 포그라운드를 잡았다가 즉시 내린다.
+            promoteForeground(mode)
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+            else @Suppress("DEPRECATION") stopForeground(true)
+        } catch (_: Throwable) {}
+        // promoteForeground 가 실패하며 lastError 를 덮어써도 차단 안내는 그대로 남긴다.
+        lastError = message
+        stopSelf()
     }
 
     private fun promoteForeground(mode: String = currentActiveMode) {
@@ -266,6 +306,23 @@ class BraveVPNService : VpnService() {
     private fun startTunnelLocked(host: String, mode: String) {
         stopTunnelLocked()
         LocalDnsMap.reset()
+        // v1.35: 망 복구·재부착 등 onStartCommand 를 거치지 않는 경로에서도 서버 실행 중이면
+        //   원격 클라이언트 터널을 만들지 않는다.
+        val guard = ServerClientGuardPolicy.evaluateClientStart(
+            mode, ServerService.running, LocalHotspot.isActive()
+        )
+        if (!guard.allowed) {
+            lastError = guard.message ?: ServerClientGuardPolicy.BLOCK_MESSAGE
+            AppLog.e("vpn", ServerClientGuardPolicy.clientBlockLog(mode, guard.blockedBy))
+            mainHandler.post {
+                try {
+                    Toast.makeText(applicationContext, lastError, Toast.LENGTH_LONG).show()
+                } catch (_: Throwable) {}
+            }
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+            stopSelf()
+            return
+        }
         try {
             System.setProperty("java.io.tmpdir", filesDir.absolutePath)
             Class.forName("hev.htproxy.TProxyService")
@@ -373,6 +430,24 @@ class BraveVPNService : VpnService() {
             //   hev-socks5-tunnel 네이티브 소켓이 모두 서버가 있는 Wi-Fi 로 나가도록
             //   프로세스 기본 망을 고정한다. 로컬 모드·Wi-Fi 없음이면 기본 망(null)으로 원복.
             if (needWifiBind) {
+                // v1.35: Wi-Fi 에 묶기 직전에 한 번 더 확인한다 — 그 사이 핫스팟 서버가 켜졌으면
+                //   절대 bindProcessToNetwork(wifiNet) 을 하지 않고 터널을 정리한다.
+                val lateGuard = ServerClientGuardPolicy.evaluateClientStart(
+                    mode, ServerService.running, LocalHotspot.isActive()
+                )
+                if (!lateGuard.allowed) {
+                    lastError = lateGuard.message ?: ServerClientGuardPolicy.BLOCK_MESSAGE
+                    AppLog.e("vpn", ServerClientGuardPolicy.clientBlockLog(mode, lateGuard.blockedBy))
+                    mainHandler.post {
+                        try {
+                            Toast.makeText(applicationContext, lastError, Toast.LENGTH_LONG).show()
+                        } catch (_: Throwable) {}
+                    }
+                    stopTunnelLocked()
+                    try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+                    stopSelf()
+                    return
+                }
                 val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
                 if (wifiNet != null && cm != null) {
                     try {
