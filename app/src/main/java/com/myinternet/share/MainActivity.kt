@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.TransitionDrawable
 import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -738,9 +739,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.35"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.36"
         } catch (_: Throwable) {
-            "1.35"
+            "1.36"
         }
     }
 
@@ -2995,6 +2996,34 @@ class MainActivity : Activity() {
      * v1.32: 로컬 핫스팟까지 포함해 모두 정리하고 프로세스 네트워크 고정을 해제한 뭐
      *        앱 자체도 finishAndRemoveTask() + killProcess() 로 완전히 종료한다.
      */
+    /**
+     * v1.36: 상단 [연결 끊기] 시 연결된 Wi-Fi까지 중단한다.
+     *  서버 폰: 로컬 핫스팟 예약 종료 + ServerService 중지.
+     *  클라이언트 폰: 현재 Wi-Fi 연결 해제 시도(disconnect/disableNetwork).
+     *  Android 10+ 에서는 설정에서 수동 연결한 Wi-Fi를 앱이 강제로 끊는 것이 제한될 수 있어
+     *  결과는 로그로 남긴다.
+     */
+    @Suppress("DEPRECATION")
+    private fun stopConnectedWifi() {
+        try { LocalHotspot.stop() } catch (_: Throwable) {}
+        try { stopService(Intent(this, ServerService::class.java)) } catch (_: Throwable) {}
+        try {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+            val info = wm.connectionInfo
+            val netId = info?.networkId ?: -1
+            val ssid = info?.ssid ?: ""
+            var disconnected = false
+            try { disconnected = wm.disconnect() } catch (_: Throwable) {}
+            var disabled = false
+            if (netId >= 0) {
+                try { disabled = wm.disableNetwork(netId) } catch (_: Throwable) {}
+            }
+            AppLog.i("ui", "연결된 Wi-Fi 중단 시도 ssid=$ssid netId=$netId disconnect=$disconnected disable=$disabled")
+        } catch (t: Throwable) {
+            AppLog.e("ui", "Wi-Fi 중단 실패", t)
+        }
+    }
+
     private fun disconnectAllConnections() {
         if (appExitStarted) return
         val flags = currentConnectionFlags()
@@ -3012,7 +3041,9 @@ class MainActivity : Activity() {
         pendingVpnStart = false
         tempProgressText = ""
         if (!plan.needed || !plan.exitApp) {
-            Toast.makeText(this, "끊을 연결이 없습니다.", Toast.LENGTH_SHORT).show()
+            // v1.36: 끊을 VPN·서버가 없어도 연결된 Wi-Fi(핫스팟 포함)는 중단한다.
+            stopConnectedWifi()
+            Toast.makeText(this, "연결된 Wi-Fi를 중단했습니다.", Toast.LENGTH_SHORT).show()
             return
         }
         isConnecting = false
@@ -3047,6 +3078,8 @@ class MainActivity : Activity() {
 
         lastTx = 0L
         lastRx = 0L
+        // v1.36: 연결된 Wi-Fi(핫스팟)까지 중단한다.
+        stopConnectedWifi()
         // v1.32: 터널·프로세스에 남은 Wi-Fi 네트워크 고정을 먼저 원복한다.
         try {
             (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)

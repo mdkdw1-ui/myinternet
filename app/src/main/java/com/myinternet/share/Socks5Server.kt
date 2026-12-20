@@ -1,5 +1,9 @@
 package com.myinternet.share
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.InputStream
@@ -13,7 +17,16 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import kotlin.concurrent.thread
 
-class Socks5Server(private val port: Int, private val bindHost: String? = null) {
+class Socks5Server(
+    private val port: Int,
+    private val bindHost: String? = null,
+    // v1.36: 원격 클라이언트 로컬 릴레이 모드. hev 네이티브 소켓은
+    // bindProcessToNetwork(Wi-Fi) 로 묶이지 않아 핫스팟 서버(10.x)에 닿지 못할 수 있으므로,
+    // hev 는 127.0.0.1 의 이 릴레이에 붙고, 릴레이의 Java 소켓만 Wi-Fi 망에 묶어 서버로 나간다.
+    private val relayUpstreamHost: String? = null,
+    private val relayUpstreamPort: Int = 0,
+    private val relayNetwork: Network? = null
+) {
     private data class DnsEntry(val addrs: List<InetAddress>, val expiresAt: Long)
 
     private var server: ServerSocket? = null
@@ -45,6 +58,51 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     fun isHealthy(): Boolean = running && server?.isClosed == false
+
+    @Volatile private var outboundCache: Pair<Long, Network?>? = null
+
+    /**
+     * v1.36: 서버 직접 포워딩용 인터넷 망. 핫스팟 AP 인터페이스나 인터넷 없는 Wi-Fi 로
+     * 나가지 않도록 검증된 셀룰러를 우선하고, 없으면 검증된 Wi-Fi, 그다음 인터넷 capability 망.
+     * 릴레이 모드에서는 업스트림이 Wi-Fi 쪽이라 이 망을 쓰지 않는다.
+     */
+    private fun outboundNetwork(): Network? {
+        if (relayUpstreamHost != null) return null
+        val now = System.currentTimeMillis()
+        outboundCache?.let { if (now - it.first < 5000) return it.second }
+        var best: Network? = null
+        var bestScore = -1
+        try {
+            val cm = App.instance.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                var score = 0
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 4
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) score += 2
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) score += 1
+                if (score > bestScore) { bestScore = score; best = n }
+            }
+        } catch (_: Throwable) {}
+        outboundCache = now to best
+        return best
+    }
+
+    private fun newOutboundSocket(): Socket =
+        try { outboundNetwork()?.socketFactory?.createSocket() ?: Socket() } catch (_: Throwable) { Socket() }
+
+    /** 업스트림 엔드포인트: 릴레이 모드면 핫스팟 서버, 아니면 내장 코어가 살아 있을 때만. */
+    private fun upstreamEndpoint(): Pair<String, Int>? {
+        if (!relayUpstreamHost.isNullOrBlank() && relayUpstreamPort in 1..65535) {
+            return relayUpstreamHost to relayUpstreamPort
+        }
+        return try {
+            if (UpstreamProxyManager.isActive(App.instance)) {
+                UpstreamProxyManager.getHost(App.instance) to UpstreamProxyManager.getPort(App.instance)
+            } else null
+        } catch (_: Throwable) { null }
+    }
 
     private fun recordEvent(msg: String) {
         val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
@@ -250,7 +308,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 DohPresets.queryUrl(DohPresets.DEFAULT_ID, null, host)
             }
             val url = URL(urlText)
-            val c = (url.openConnection() as HttpsURLConnection).apply {
+            val c = ((outboundNetwork()?.openConnection(url) ?: url.openConnection()) as HttpsURLConnection).apply {
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/dns-json")
                 connectTimeout = 1000
@@ -324,7 +382,9 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 if (dohAddrs.isNotEmpty()) {
                     dohAddrs
                 } else {
-                    InetAddress.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }
+                    (outboundNetwork()?.getAllByName(host)?.toList()
+                        ?: InetAddress.getAllByName(host).toList())
+                        .sortedBy { if (it is Inet4Address) 0 else 1 }
                 }
             } catch (e: UnknownHostException) {
                 negDnsCache[cacheKey] = System.currentTimeMillis() + 10_000L
@@ -345,7 +405,9 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         if ((upHost == "127.0.0.1" || upHost == "localhost" || upHost == "0.0.0.0") && upPort == boundPort) {
             throw IllegalStateException("업스트림 포트($upPort)가 자기 자신과 충돌합니다")
         }
-        val s = Socket()
+        val s = try {
+            relayNetwork?.socketFactory?.createSocket() ?: Socket()
+        } catch (_: Throwable) { Socket() }
         try {
             s.tcpNoDelay = true
             s.keepAlive = true
@@ -426,20 +488,16 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             }
         } catch (_: Throwable) {}
 
-        val useUpstream = try {
-            // 내장 우회 코어가 살아 있을 때만 업스트림을 쓴다 (죽은 127.0.0.1:10808 방지)
-            UpstreamProxyManager.isActive(App.instance)
-        } catch (_: Throwable) {
-            false
-        }
+        val upstream = upstreamEndpoint()
+        val useUpstream = upstream != null
 
         var r: Socket? = null
         var err: Exception? = null
         var viaLabel = ""
         val startTime = System.currentTimeMillis()
-        if (useUpstream) {
-            val upHost = UpstreamProxyManager.getHost(App.instance)
-            val upPort = UpstreamProxyManager.getPort(App.instance)
+        if (upstream != null) {
+            val upHost = upstream.first
+            val upPort = upstream.second
             viaLabel = "업스트림 $upHost:$upPort"
             try {
                 r = connectViaUpstream(upHost, upPort, targetHost, dport)
@@ -457,7 +515,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         err = Exception("전체 타임아웃 10초 초과")
                         break
                     }
-                    val s = Socket()
+                    val s = newOutboundSocket()
                     try {
                         s.tcpNoDelay = true
                         s.keepAlive = true
@@ -548,22 +606,22 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
     }
 
     private fun udpAssociate(c: Socket, i: InputStream, o: OutputStream) {
-        val useUpstream = try {
-            // 내장 우회 코어가 살아 있을 때만 업스트림을 쓴다 (죽은 127.0.0.1:10808 방지)
-            UpstreamProxyManager.isActive(App.instance)
-        } catch (_: Throwable) {
-            false
-        }
-        if (useUpstream) {
-            val upHost = UpstreamProxyManager.getHost(App.instance)
-            val upPort = UpstreamProxyManager.getPort(App.instance)
-            udpAssociateViaUpstream(c, i, o, upHost, upPort)
+        val upstream = upstreamEndpoint()
+        if (upstream != null) {
+            udpAssociateViaUpstream(c, i, o, upstream.first, upstream.second)
             return
         }
+        // v1.36: 클라이언트 쪽 소켓과 인터넷 쪽 소켓을 분리한다.
+        //  인터넷 쪽만 셀룰러(검증된 인터넷 망)에 묶어야 핫스팟 클라이언트 패킷 수신과
+        //  인터넷 응답 수신이 서로 다른 인터페이스에서 모두 성립한다.
         val us = DatagramSocket(0)
+        val netUs = DatagramSocket(0)
+        try { outboundNetwork()?.bindSocket(netUs) } catch (_: Throwable) {}
         activeUdp.incrementAndGet()
         activeDatagrams.add(us)
+        activeDatagrams.add(netUs)
         try { us.soTimeout = 15000 } catch (_: Exception) {}
+        try { netUs.soTimeout = 15000 } catch (_: Exception) {}
         try { c.soTimeout = 15000 } catch (_: Exception) {}
 
         val rawLocal = c.localAddress.address
@@ -580,130 +638,147 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         o.flush()
 
         val clientAddr: InetAddress = c.inetAddress
+        val clientPort = AtomicInteger(-1)
         val lastActive = AtomicLong(System.currentTimeMillis())
         recordEvent("UDP_ASSOCIATE 시작 ${clientAddr.hostAddress} → 릴레이 포트 ${us.localPort}")
         AppLog.i("srv", "UDP_ASSOCIATE 시작 client=${clientAddr.hostAddress} relay=${us.localPort}")
+
+        // 클라이언트 -> 인터넷
         thread(isDaemon = true) {
-            val hdr = 22
-            val buf = ByteArray(65535 + hdr)
-            val p = DatagramPacket(buf, hdr, buf.size - hdr)
+            val buf = ByteArray(65535 + 260)
+            val pkt = DatagramPacket(buf, buf.size)
             val sp = DatagramPacket(buf, 0)
-            var clientPort = -1
             try {
-                while (running && !us.isClosed) {
-                    p.setData(buf, hdr, buf.size - hdr)
+                while (running && !us.isClosed && !netUs.isClosed) {
+                    pkt.setData(buf, 0, buf.size)
                     try {
-                        us.receive(p)
+                        us.receive(pkt)
                         lastActive.set(System.currentTimeMillis())
                     } catch (_: SocketTimeoutException) {
                         if (System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                         continue
                     }
-
-                    val len = p.length
-                    val end = hdr + len
-                    if (sameAddress(p.address, clientAddr) && (clientPort == -1 || p.port == clientPort)) {
-                        clientPort = p.port
-                        if (len < 10 || buf[hdr + 2].toInt() != 0) continue
-                        var idx = hdr + 3
-                        if (idx >= end) continue
-                        val at = buf[idx++].toInt() and 255
-                        val dst: InetAddress = when (at) {
-                            1 -> {
-                                if (idx + 6 > end) continue
-                                val a = buf.copyOfRange(idx, idx + 4)
-                                idx += 4
-                                if (isVirtualTunnelBytes(a)) {
-                                    val mapped = LocalDnsMap.resolveDomainBytes(a) ?: continue
-                                    try {
-                                        if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED) &&
-                                            AdBlockFilterManager.isBlocked(mapped)) {
-                                            AppLog.i("srv", "광고 UDP 차단: $mapped")
-                                            continue
-                                        }
-                                    } catch (_: Throwable) {}
-                                    try { resolve(mapped).first() } catch (_: Exception) { continue }
-                                } else {
-                                    InetAddress.getByAddress(a)
-                                }
-                            }
-                            4 -> {
-                                if (idx + 18 > end) continue
-                                val a = buf.copyOfRange(idx, idx + 16)
-                                idx += 16
-                                InetAddress.getByAddress(a)
-                            }
-                            3 -> {
-                                if (idx + 1 > end) continue
-                                val l = buf[idx++].toInt() and 255
-                                if (idx + l + 2 > end) continue
-                                val h = String(buf, idx, l)
-                                idx += l
+                    val prevPort = clientPort.get()
+                    if (!sameAddress(pkt.address, clientAddr) || (prevPort != -1 && pkt.port != prevPort)) continue
+                    if (prevPort == -1) clientPort.set(pkt.port)
+                    val len = pkt.length
+                    if (len < 10 || buf[2].toInt() != 0) continue
+                    var idx = 3
+                    val at = buf[idx++].toInt() and 255
+                    val dst: InetAddress = when (at) {
+                        1 -> {
+                            if (idx + 6 > len) continue
+                            val a = buf.copyOfRange(idx, idx + 4)
+                            idx += 4
+                            if (isVirtualTunnelBytes(a)) {
+                                val mapped = LocalDnsMap.resolveDomainBytes(a) ?: continue
                                 try {
-                                    if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
-                                        if (AdBlockFilterManager.isBlocked(h)) {
-                                            AppLog.i("srv", "광고 UDP 차단: $h")
-                                            continue
-                                        }
-                                    }
+                                    if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED) &&
+                                        AdBlockFilterManager.isBlocked(mapped)) continue
                                 } catch (_: Throwable) {}
-                                try { resolve(h).first() } catch (_: Exception) { continue }
-                            }
-                            else -> continue
+                                try { resolve(mapped).first() } catch (_: Exception) { continue }
+                            } else InetAddress.getByAddress(a)
                         }
-                        if (idx + 2 > end) continue
-                        val dp = ((buf[idx].toInt() and 255) shl 8) or (buf[idx + 1].toInt() and 255)
-                        idx += 2
-                        sp.setData(buf, idx, end - idx)
-                        sp.address = dst
-                        sp.port = dp
-                        // 한 목적지로의 전송 실패(라우팅 없음 등)가 UDP 릴레이 전체를 죽이지 않게 한다.
-                        // v1.35: 완전 무음 대신 15초 스로틀로 'UDP 전송 실패'를 남긴다.
-                        try { us.send(sp) } catch (e: Exception) {
-                            logUdpSendFailure("목적지", "${dst.hostAddress}:$dp", e)
-                            continue
+                        4 -> {
+                            if (idx + 18 > len) continue
+                            val a = buf.copyOfRange(idx, idx + 16)
+                            idx += 16
+                            InetAddress.getByAddress(a)
                         }
-                    } else if (clientPort != -1) {
-                        val a = p.address.address
-                        val hl = 4 + a.size + 2
-                        if (hl > hdr || len > buf.size - hdr) continue
-                        val st = hdr - hl
-                        buf[st] = 0; buf[st + 1] = 0; buf[st + 2] = 0
-                        buf[st + 3] = (if (a.size == 4) 1 else 4).toByte()
-                        System.arraycopy(a, 0, buf, st + 4, a.size)
-                        buf[st + 4 + a.size] = (p.port ushr 8).toByte()
-                        buf[st + 5 + a.size] = (p.port and 255).toByte()
-                        sp.setData(buf, st, hl + len)
-                        sp.address = clientAddr
-                        sp.port = clientPort
-                        try { us.send(sp) } catch (e: Exception) {
-                            logUdpSendFailure("클라이언트", "${clientAddr.hostAddress}:$clientPort", e)
-                            continue
+                        3 -> {
+                            if (idx + 1 > len) continue
+                            val l = buf[idx++].toInt() and 255
+                            if (idx + l + 2 > len) continue
+                            val h = String(buf, idx, l)
+                            idx += l
+                            try {
+                                if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED) &&
+                                    AdBlockFilterManager.isBlocked(h)) continue
+                            } catch (_: Throwable) {}
+                            try { resolve(h).first() } catch (_: Exception) { continue }
                         }
+                        else -> continue
+                    }
+                    if (idx + 2 > len) continue
+                    val dp = ((buf[idx].toInt() and 255) shl 8) or (buf[idx + 1].toInt() and 255)
+                    idx += 2
+                    sp.setData(buf, idx, len - idx)
+                    sp.address = dst
+                    sp.port = dp
+                    try { netUs.send(sp) } catch (e: Exception) {
+                        logUdpSendFailure("목적지", "${dst.hostAddress}:$dp", e)
+                        continue
                     }
                 }
             } catch (_: Exception) {
             } finally {
-                activeDatagrams.remove(us)
                 try { us.close() } catch (_: Exception) {}
-                // UDP 릴레이 종료 시 TCP 제어 소켓도 즉시 닫아 세마포어/스레드 누수 방지
+                try { netUs.close() } catch (_: Exception) {}
                 try { c.close() } catch (_: Exception) {}
-                AppLog.i("srv", "UDP_ASSOCIATE 종료 relay=${us.localPort} active=${activeUdp.get()}")
             }
         }
+
+        // 인터넷 -> 클라이언트
+        thread(isDaemon = true) {
+            val hdr = 22
+            val buf = ByteArray(65535 + hdr)
+            val pkt = DatagramPacket(buf, hdr, buf.size - hdr)
+            val sp = DatagramPacket(buf, 0)
+            try {
+                while (running && !us.isClosed && !netUs.isClosed) {
+                    pkt.setData(buf, hdr, buf.size - hdr)
+                    try {
+                        netUs.receive(pkt)
+                        lastActive.set(System.currentTimeMillis())
+                    } catch (_: SocketTimeoutException) {
+                        if (System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
+                        continue
+                    }
+                    val cPort = clientPort.get()
+                    if (cPort == -1) continue
+                    val len = pkt.length
+                    val a = pkt.address.address
+                    val hl = 4 + a.size + 2
+                    if (hl > hdr) continue
+                    val st = hdr - hl
+                    buf[st] = 0; buf[st + 1] = 0; buf[st + 2] = 0
+                    buf[st + 3] = (if (a.size == 4) 1 else 4).toByte()
+                    System.arraycopy(a, 0, buf, st + 4, a.size)
+                    buf[st + 4 + a.size] = (pkt.port ushr 8).toByte()
+                    buf[st + 5 + a.size] = (pkt.port and 255).toByte()
+                    sp.setData(buf, st, hl + len)
+                    sp.address = clientAddr
+                    sp.port = cPort
+                    try { us.send(sp) } catch (e: Exception) {
+                        logUdpSendFailure("클라이언트", "${clientAddr.hostAddress}:$cPort", e)
+                        continue
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { us.close() } catch (_: Exception) {}
+                try { netUs.close() } catch (_: Exception) {}
+                try { c.close() } catch (_: Exception) {}
+            }
+        }
+
         try {
-            while (running && !us.isClosed) {
+            while (running && !us.isClosed && !netUs.isClosed) {
                 try {
                     if (i.read() < 0) break
                 } catch (_: SocketTimeoutException) {
-                    if (us.isClosed || System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
+                    if (us.isClosed || netUs.isClosed ||
+                        System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                 }
             }
         } catch (_: Exception) {
         } finally {
             activeUdp.decrementAndGet()
             activeDatagrams.remove(us)
+            activeDatagrams.remove(netUs)
             try { us.close() } catch (_: Exception) {}
+            try { netUs.close() } catch (_: Exception) {}
+            AppLog.i("srv", "UDP_ASSOCIATE 종료 relay=${us.localPort} active=${activeUdp.get()}")
         }
     }
 
@@ -721,7 +796,9 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         }
         var uc: Socket? = null
         try {
-            val sock = Socket()
+            val sock = try {
+                relayNetwork?.socketFactory?.createSocket() ?: Socket()
+            } catch (_: Throwable) { Socket() }
             sock.tcpNoDelay = true
             sock.keepAlive = true
             sock.connect(InetSocketAddress(upHost, upPort), 4000)
@@ -763,6 +840,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
 
             val us = DatagramSocket(0)
             val upUs = DatagramSocket(0)
+            // v1.36: 릴레이 모드에서는 업스트림 UDP 소켓을 핫스팟 Wi-Fi 망에 묶는다.
+            try { relayNetwork?.bindSocket(upUs) } catch (_: Throwable) {}
             activeUdp.incrementAndGet()
             activeDatagrams.add(us)
             activeDatagrams.add(upUs)

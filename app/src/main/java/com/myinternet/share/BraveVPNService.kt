@@ -471,6 +471,24 @@ class BraveVPNService : VpnService() {
 
             var targetHost = host
             var targetPort = ServerService.PORT
+            if (mode != "local") {
+                // v1.36: 원격 클라이언트는 hev -> 127.0.0.1 로컬 릴레이 -> 핫스팟 서버 경로로 간다.
+                //  hev 네이티브 소켓은 bindProcessToNetwork(Wi-Fi) 로 묶이지 않아 기본 망(셀룰러)으로
+                //  나가 10.x 서버에 닿지 못하는 경우가 있었다(서버 로그에 CONNECT/UDP 기록 없음, rx 정체).
+                //  릴레이의 Java 소켓만 Wi-Fi 망에 묶으면 TCP·UDP 모두 서버로 확실히 나간다.
+                val ls = Socks5Server(
+                    0, "127.0.0.1",
+                    relayUpstreamHost = host,
+                    relayUpstreamPort = ServerService.PORT,
+                    relayNetwork = wifiNet
+                )
+                ls.start()
+                localSocks = ls
+                localSocksInstance = ls
+                targetHost = "127.0.0.1"
+                targetPort = ls.boundPort
+                AppLog.i("vpn", "로컬 릴레이 시작 127.0.0.1:${ls.boundPort} -> $host:${ServerService.PORT} wifi=${if (wifiNet != null) "bound" else "none"}")
+            }
             if (mode == "local") {
                 if (xrayDirect) {
                     // 자바 SOCKS5 서버를 거치지 않고 내장 코어의 socks-in 으로 직접 연결한다.
@@ -797,7 +815,7 @@ class BraveVPNService : VpnService() {
                         }
                     }
                     val bridgeDead = tunBridge?.let { !it.isAlive() } ?: false
-                    val socksDead = mode == "local" && (localSocks?.isHealthy() == false)
+                    val socksDead = localSocks != null && (localSocks?.isHealthy() == false)
                     // 직결 모드는 내장 코어에 직접 붙기 때문에, 코어가 죽으면 새 연결이 모두 막힌다.
                     // 단 프로필 전환·재시작 중(transitioning/starting)은 정상 구간이므로 기다린다.
                     val coreDown = directLocalActive &&
@@ -890,9 +908,10 @@ class BraveVPNService : VpnService() {
 
     /** 헬스 프로브가 거쳐 갈 SOCKS5 주소: 지금 실제 경로. */
     private fun healthProbeTarget(host: String, mode: String): Pair<String, Int> {
+        // v1.36: 로컬·원격 모두 실제 경로인 로컬 릴레이(127.0.0.1)를 거쳐 프로브한다.
+        val ls = localSocks
+        if (ls != null && ls.isHealthy() && ls.boundPort > 0) return "127.0.0.1" to ls.boundPort
         if (mode == "local") {
-            val ls = localSocks
-            if (ls != null && ls.isHealthy() && ls.boundPort > 0) return "127.0.0.1" to ls.boundPort
             return EmbeddedXrayManager.DEFAULT_SOCKS_HOST to EmbeddedXrayManager.DEFAULT_SOCKS_PORT
         }
         return host to ServerService.PORT
