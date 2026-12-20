@@ -375,6 +375,21 @@ class BraveVPNService : VpnService() {
                     )
                 }
             }
+            // v1.39: 원격 클라이언트(udp/tcp) VPN 을 비과금(unmetered) 망으로 선언한다.
+            //   v1.37 에서 기반 망을 빈 배열로 끊으면 Android 는 VPN 의 기반 망이 없어 메터드(metered)
+            //   기본값으로 두고, Play Store·DownloadManager 는 "Wi-Fi 에서만 다운로드" 정책 때문에
+            //   업데이트를 '대기 중...'으로 멈춰 둔다. API 29+ builder.setMetered(false) 로
+            //   NET_CAPABILITY_NOT_METERED 를 부여하면 Play Store 가 VPN 위에서도 다운로드한다.
+            //   local(이 폰 보호 VPN)은 호출하지 않아 실제 기반 망(Wi-Fi/셀룰러)의 과금 상태를 따른다.
+            if (ClientNetworkPolicy.shouldSetUnmetered(mode)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setMetered(false)
+                    AppLog.i(
+                        "vpn",
+                        "원격 클라이언트: 비과금(unmetered) 망 선언(setMetered=false) — Play Store·DownloadManager 업데이트 대기 해소"
+                    )
+                }
+            }
 
             // 이 폰 보호 VPN + 내장 우회 직결 경로:
             //  방화벽·광고차단이 모두 꺼져 있으면 TunFirewallBridge·Socks5Server(자바 2단 복사)를

@@ -110,15 +110,15 @@ class V137NoCellularUnderlyingNetworkTest {
     }
 
     @Test
-    fun versionIs138AndCode21() {
+    fun versionIs139AndCode22() {
         val g = listOf(File("build.gradle.kts"), File("app/build.gradle.kts"))
             .firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 21"))
-        assertTrue(src.contains("versionName = \"1.38\""))
+        assertTrue(src.contains("versionCode = 22"))
+        assertTrue(src.contains("versionName = \"1.39\""))
         val main = source("MainActivity.kt")!!.readText()
-        assertTrue(main.contains("?: \"1.38\""))
-        assertTrue(main.contains("\"1.38\""))
+        assertTrue(main.contains("?: \"1.39\""))
+        assertTrue(main.contains("\"1.39\""))
     }
 }

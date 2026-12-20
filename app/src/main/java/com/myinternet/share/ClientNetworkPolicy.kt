@@ -88,6 +88,20 @@ object ClientNetworkPolicy {
      */
     fun shouldSetEmptyUnderlyingNetworks(mode: String?): Boolean = isRemoteClientMode(mode)
 
+    /**
+     * v1.39: 원격 클라이언트 VPN 을 비과금(unmetered) 망으로 선언(builder.setMetered(false))해야 하는가.
+     *
+     * 배경: v1.37 에서 setUnderlyingNetworks(emptyArray()) 로 기반 망 상속을 끊으면 Android 는
+     * VPN 의 기반 망이 없어 이를 기본 과금(metered) 망으로 취급한다. 모바일 데이터·유심이 없는
+     * 클라이언트 폰(핫스팟 Wi-Fi 만 연결)에서는 Play Store(Google Drive 업데이트)와 DownloadManager 가
+     * "Wi-Fi 에서만 다운로드" 정책 때문에 VPN 위에서 업데이트를 '대기 중...'으로 멈춰 둔다.
+     * 원격 클라이언트(udp/tcp) VPN 을 비과금 망(setMetered(false), API 29+)으로 선언하면
+     * NET_CAPABILITY_NOT_METERED 가 부여되어 Play Store 가 VPN 위에서도 다운로드를 내려받는다.
+     *
+     * local(이 폰 보호 VPN)은 false — 실제 기반 망(Wi-Fi/셀룰러)의 과금 상태를 그대로 따른다.
+     */
+    fun shouldSetUnmetered(mode: String?): Boolean = isRemoteClientMode(mode)
+
     /** v1.38: local(이 폰 보호 VPN)이 쓰는 기존 mapdns 가상 DNS 주소. */
     const val LOCAL_MAP_DNS_IP = "198.18.0.2"
 
