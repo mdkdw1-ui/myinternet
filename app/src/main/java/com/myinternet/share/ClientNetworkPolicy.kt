@@ -88,6 +88,31 @@ object ClientNetworkPolicy {
      */
     fun shouldSetEmptyUnderlyingNetworks(mode: String?): Boolean = isRemoteClientMode(mode)
 
+    /** v1.38: local(이 폰 보호 VPN)이 쓰는 기존 mapdns 가상 DNS 주소. */
+    const val LOCAL_MAP_DNS_IP = "198.18.0.2"
+
+    /** v1.38: 원격 클라이언트(udp/tcp)가 쓰는 공인 DNS 서버. UDP 53 은 릴레이가 TCP DNS-over-SOCKS5 로 전달한다. */
+    val REMOTE_DNS_SERVERS: List<String> = listOf("1.1.1.1", "8.8.8.8")
+
+    /**
+     * v1.38: 모드별 VPN DNS 서버 목록.
+     *  - 원격 클라이언트(udp/tcp): 1.1.1.1, 8.8.8.8 (mapdns 제거 → UDP 53 을 로컬 릴레이가 TCP DNS 로 포워딩)
+     *  - local(이 폰 보호 VPN)·기타: 기존 198.18.0.2 (hev mapdns 유지)
+     */
+    fun dnsServersForMode(mode: String?): List<String> =
+        if (isRemoteClientMode(mode)) REMOTE_DNS_SERVERS else listOf(LOCAL_MAP_DNS_IP)
+
+    /** v1.38: hev.yml 에 mapdns 블록을 넣을지. 원격 클라이언트는 mapdns 를 쓰지 않는다(false). */
+    fun useMapDns(mode: String?): Boolean = !isRemoteClientMode(mode)
+
+    /**
+     * v1.38: hev.yml 의 socks5.udp 값.
+     * 원격 클라이언트는 tcp 모드여도 로컬 릴레이(127.0.0.1)와 통신하므로 항상 'udp' 를 써서
+     * hev 가 Socks5Server 의 UDP_ASSOCIATE 경로(UDP 53 → TCP DNS-over-SOCKS5 포함)를 타게 한다.
+     */
+    fun hevUdpMode(mode: String?): String =
+        if (isRemoteClientMode(mode)) "udp" else if (mode == "tcp") "tcp" else "udp"
+
     /**
      * 후보 점수. Wi-Fi 가 아니거나 VPN 이면 null(부적격).
      * 같은 서브넷/게이트웨이(+100) ≫ 기본 라우트(+20) > 인터넷 capability(+10).

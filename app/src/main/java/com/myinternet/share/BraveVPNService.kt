@@ -345,7 +345,14 @@ class BraveVPNService : VpnService() {
                 .setSession(if (mode == "local") "MyInternet-Guard" else "MyInternet")
                 .setMtu(1420)
                 .addAddress("198.18.0.1", 32)
-                .addDnsServer("198.18.0.2")
+            // v1.38: 원격 클라이언트(mode != local)는 VPN DNS 로 공인 리졸버 1.1.1.1·8.8.8.8 을 쓴다.
+            //   hev.yml 에서 mapdns 를 제거하면 hev 가 DNS UDP 53 패킷을 그대로 SOCKS5 UDP 로
+            //   로컬 릴레이(127.0.0.1)에 넘기고, Socks5Server 가 TCP DNS-over-SOCKS5 로 포워딩한다.
+            //   local(이 폰 보호 VPN)은 기존처럼 mapdns 가상 DNS(198.18.0.2)를 유지한다.
+            val dnsServers = ClientNetworkPolicy.dnsServersForMode(mode)
+            for (dns in dnsServers) {
+                builder.addDnsServer(dns)
+            }
             // v1.33: builder.setUnderlyingNetworks(arrayOf(wifiNet)) 을 호출하지 않는다.
             //   핫스팟 Wi-Fi 는 NET_CAPABILITY_INTERNET/VALIDATED 가 없어서, 이를 VPN 의 기반 망으로
             //   알리면 Android 가 이 VPN 자체를 "인터넷 불가"로 판정한다 → 크롬 등 일반 앱이
@@ -532,31 +539,40 @@ class BraveVPNService : VpnService() {
 
             val logFile = File(filesDir, "hev.log")
             val cfg = File(filesDir, "hev.yml")
-            val udpMode = if (mode == "tcp") "tcp" else "udp"
+            // v1.38: 원격 클라이언트는 tcp 모드여도 로컬 릴레이(127.0.0.1)와 통신하므로 항상 'udp' 를 써서
+            //   hev 가 Socks5Server 의 UDP_ASSOCIATE 경로(DNS-over-TCP 포워딩 포함)를 타게 한다.
+            val udpMode = ClientNetworkPolicy.hevUdpMode(mode)
 
-            // mapdns는 원격 클라이언트 모드에서 ATYP=3 도메인 전달용으로 유지 (로컬 모드는 TunFirewallBridge LocalDnsMap이 직접 응답)
-            val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 20000"
+            // v1.38: mapdns 는 local 모드에서만 쓴다. 원격 클라이언트(mode != local)는 mapdns 블록을 제거해
+            //   hev 가 DNS UDP 53 패킷을 mapdns 로 먹지 않고 SOCKS5 UDP 로 로컬 릴레이에 그대로 넘기게 한다.
+            val useMapDns = ClientNetworkPolicy.useMapDns(mode)
 
             // misc.read-write-timeout: hev 가 한 연결을 유휴 상태로 끊어버리는 시간(ms).
             //  기존 60초는 유튜브·메신저 장기 폴링이 잠깐 쉴 때도 끊겨 "잘 되다가 끊기는" 데 한몫했다
             //  → 300초(5분)로 늘려 실제로 죽은 연결만 정리되게 한다.
-            cfg.writeText(
-                """
-                tunnel:
-                  mtu: 1420
-                  ipv4: 198.18.0.1
-                socks5:
-                  address: $targetHost
-                  port: $targetPort
-                  udp: '$udpMode'
-                  pipeline: true
-                mapdns:
-                $dnsLine
-                misc:
-                  log-file: ${logFile.absolutePath}
-                  log-level: warn
-                  read-write-timeout: 300000
-                """.trimIndent() + "\n"
+            val cfgLines = mutableListOf(
+                "tunnel:",
+                "  mtu: 1420",
+                "  ipv4: 198.18.0.1",
+                "socks5:",
+                "  address: $targetHost",
+                "  port: $targetPort",
+                "  udp: '$udpMode'",
+                "  pipeline: true"
+            )
+            if (useMapDns) {
+                val dnsLine = "    address: 198.18.0.2\n    port: 53\n    network: 100.64.0.0\n    netmask: 255.192.0.0\n    cache-size: 20000"
+                cfgLines += "mapdns:"
+                cfgLines += dnsLine
+            }
+            cfgLines += "misc:"
+            cfgLines += "  log-file: ${logFile.absolutePath}"
+            cfgLines += "  log-level: warn"
+            cfgLines += "  read-write-timeout: 300000"
+            cfg.writeText(cfgLines.joinToString("\n") + "\n")
+            AppLog.i(
+                "vpn",
+                "DNS 설정(mode=$mode): servers=${dnsServers.joinToString(",")} mapdns=$useMapDns hev.udp=$udpMode"
             )
 
             val ok = synchronized(jniLock) {

@@ -41,6 +41,9 @@ class Socks5Server(
     /** v1.35: UDP 전송 실패·TCP 성공 진단 로그를 15초에 한 번만 남기는 스로틀. */
     private val udpErrThrottle = DiagLogThrottle()
     private val tcpOkThrottle = DiagLogThrottle()
+    /** v1.38: UDP 53 → TCP DNS-over-SOCKS5 포워딩 성공/실패 진단 스로틀. */
+    private val dnsTcpOkThrottle = DiagLogThrottle()
+    private val dnsTcpFailThrottle = DiagLogThrottle()
     @Volatile private var running = false
     @Volatile private var dohFailCount = 0
     @Volatile private var dohCooldownUntil = 0L
@@ -132,6 +135,8 @@ class Socks5Server(
         errLogThrottle.clear()
         udpErrThrottle.clear()
         tcpOkThrottle.clear()
+        dnsTcpOkThrottle.clear()
+        dnsTcpFailThrottle.clear()
         dohFailCount = 0
         dohCooldownUntil = 0L
     }
@@ -157,6 +162,8 @@ class Socks5Server(
          */
         const val TCP_IDLE_TIMEOUT_MS = 310_000
         const val UDP_IDLE_TIMEOUT_MS = 330_000L
+        /** v1.38: DNS-over-TCP 업스트림 질의 응답 대기 시간(ms). */
+        const val DNS_TCP_TIMEOUT_MS = 5_000
     }
 
     fun start() {
@@ -464,6 +471,35 @@ class Socks5Server(
             try { s.close() } catch (_: Exception) {}
             throw e
         }
+    }
+
+    /**
+     * v1.38: UDP로 들어온 DNS 질의를 이미 검증된 업스트림 SOCKS5 CONNECT 경로
+     * (`connectViaUpstream(upHost, upPort, "1.1.1.1", 53)` → 실패 시 `"8.8.8.8", 53`)로
+     * RFC 1035 DNS-over-TCP(2바이트 길이 + 질의)로 전달하고 응답 본문을 돌려준다.
+     * @return (DNS 응답 본문, 사용한 서버 문자열)
+     */
+    private fun dnsQueryViaTcp(upHost: String, upPort: Int, query: ByteArray): Pair<ByteArray, String> {
+        var lastErr: Exception? = null
+        for ((server, port) in DnsTcpFraming.UPSTREAM_DNS_SERVERS) {
+            var s: Socket? = null
+            try {
+                val sock = connectViaUpstream(upHost, upPort, server, port)
+                s = sock
+                sock.soTimeout = DNS_TCP_TIMEOUT_MS
+                val uo = sock.getOutputStream()
+                val ui = DataInputStream(sock.getInputStream())
+                DnsTcpFraming.writeFramed(uo, query)
+                val resp = DnsTcpFraming.readFramed(ui)
+                if (resp == null || resp.isEmpty()) throw Exception("빈 DNS 응답")
+                return resp to "$server:$port"
+            } catch (e: Exception) {
+                lastErr = e
+            } finally {
+                try { s?.close() } catch (_: Exception) {}
+            }
+        }
+        throw lastErr ?: Exception("DNS-over-TCP 서버 없음")
     }
 
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
@@ -890,6 +926,7 @@ class Socks5Server(
 
                         var idx = 3
                         val at = buf[idx++].toInt() and 255
+                        val addrStart = idx
                         var forwardBuf = buf
                         var forwardLen = len
                         when (at) {
@@ -935,12 +972,69 @@ class Socks5Server(
                                         continue
                                     }
                                 } catch (_: Throwable) {}
+                                idx += l
                             }
                             4 -> {
                                 if (idx + 18 > len) continue
+                                idx += 16
                             }
                             else -> continue
                         }
+                        if (idx + 2 > len) continue
+                        val dp = DnsTcpFraming.decodeLength(buf[idx].toInt(), buf[idx + 1].toInt())
+
+                        // v1.38: 원격 클라이언트(로컬 릴레이)에서 목적지 포트가 53 인 DNS 질의는
+                        //   업스트림으로 UDP 전송하지 않고, 이미 100% 동작하는 TCP CONNECT 경로로
+                        //   RFC 1035 DNS-over-TCP 로 전달한다. pool.execute 로 비동기 처리해
+                        //   us.receive 루프가 블로킹되지 않게 한다.
+                        if (dp == DnsTcpFraming.DNS_PORT && relayUpstreamHost != null) {
+                            val payloadOff = idx + 2
+                            val query = buf.copyOfRange(payloadOff, len)
+                            val replyPort = clientPort.get()
+                            if (query.isEmpty() || replyPort <= 0) continue
+                            val replyAddr = when (at) {
+                                1 -> buf.copyOfRange(addrStart, addrStart + 4)
+                                4 -> buf.copyOfRange(addrStart, addrStart + 16)
+                                3 -> {
+                                    val l = buf[addrStart].toInt() and 255
+                                    if (l <= 0 || addrStart + 1 + l > len) continue
+                                    buf.copyOfRange(addrStart + 1, addrStart + 1 + l)
+                                }
+                                else -> continue
+                            }
+                            val replyAddrCopy = replyAddr.copyOf()
+                            lastActive.set(System.currentTimeMillis())
+                            try {
+                                pool.execute {
+                                    if (!running) return@execute
+                                    try {
+                                        val (dnsResp, via) = dnsQueryViaTcp(upHost, upPort, query)
+                                        if (!running) return@execute
+                                        val out = DnsTcpFraming.buildUdpResponse(at, replyAddrCopy, dp, dnsResp)
+                                        val replyPkt = DatagramPacket(out, out.size, clientAddr, replyPort)
+                                        us.send(replyPkt)
+                                        lastActive.set(System.currentTimeMillis())
+                                        if (dnsTcpOkThrottle.shouldLog("dns-tcp-ok:$via")) {
+                                            val msg = "DNS-over-TCP 성공 $via 질의=${query.size}B 응답=${dnsResp.size}B"
+                                            recordEvent(msg)
+                                            AppLog.i("srv", msg)
+                                        }
+                                    } catch (e: Exception) {
+                                        if (dnsTcpFailThrottle.shouldLog("dns-tcp-fail:${e.javaClass.simpleName}")) {
+                                            val msg = "DNS-over-TCP 실패 ${e.javaClass.simpleName}: ${e.message}"
+                                            recordEvent(msg)
+                                            AppLog.e("srv", msg)
+                                        }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                if (dnsTcpFailThrottle.shouldLog("dns-tcp-submit:${e.javaClass.simpleName}")) {
+                                    AppLog.e("srv", "DNS-over-TCP 작업 제출 실패 ${e.javaClass.simpleName}: ${e.message}")
+                                }
+                            }
+                            continue
+                        }
+
                         sp.setData(forwardBuf, 0, forwardLen)
                         sp.address = upRelayAddr
                         sp.port = rbndPort
