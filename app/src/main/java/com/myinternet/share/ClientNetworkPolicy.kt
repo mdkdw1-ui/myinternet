@@ -20,7 +20,9 @@ data class WifiNetCandidate(
     val hasInternet: Boolean = false,
     val hasDefaultRoute: Boolean = false,
     val addresses: List<WifiIpv4Address> = emptyList(),
-    val gateways: List<Int> = emptyList()
+    val gateways: List<Int> = emptyList(),
+    /** v1.34: Android 11+ LinkProperties.dhcpServerAddress (IPv4 정수). 핫스팟 클라에서는 서버 폰 IP. */
+    val dhcpServer: Int? = null
 )
 
 object ClientNetworkPolicy {
@@ -83,7 +85,8 @@ object ClientNetworkPolicy {
         if (target != null) {
             val subnetMatch = candidate.addresses.any { inSubnet(target, it.address, it.prefixLength) }
             val gatewayMatch = candidate.gateways.any { it == target }
-            if (subnetMatch || gatewayMatch) score += SCORE_SUBNET_MATCH
+            val dhcpMatch = candidate.dhcpServer != null && candidate.dhcpServer == target
+            if (subnetMatch || gatewayMatch || dhcpMatch) score += SCORE_SUBNET_MATCH
         }
         if (candidate.hasDefaultRoute) score += SCORE_DEFAULT_ROUTE
         if (candidate.hasInternet) score += SCORE_INTERNET

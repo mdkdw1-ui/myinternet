@@ -32,6 +32,9 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var hostEt: EditText
+    // v1.34: 서버 IP 자동 찾기 버튼·중복 실행 방지
+    private lateinit var btnFindHost: Button
+    private val findingHost = java.util.concurrent.atomic.AtomicBoolean(false)
     private lateinit var btnServer: Button
     private lateinit var btnClientUdp: Button
     private lateinit var btnClientTcp: Button
@@ -419,7 +422,22 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 14f), UiKit.dp(this@MainActivity, 10f),
                 UiKit.dp(this@MainActivity, 14f), UiKit.dp(this@MainActivity, 10f))
         }
-        connectRoot.addView(hostEt, LinearLayout.LayoutParams(-1, UiKit.dp(this@MainActivity, 46f)))
+        // v1.34: 주소 입력칸 옆 [자동 찾기] 버튼 — 매번 바뀌는 핫스팟 서버 IP 를 찾아 채운다.
+        val hostRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hostRow.addView(hostEt, LinearLayout.LayoutParams(0, UiKit.dp(this, 46f), 1f))
+        btnFindHost = UiKit.button(this, "자동 찾기", 0xFF00838F.toInt(), heightDp = 46f, sizeSp = 13f).apply {
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(UiKit.dp(this@MainActivity, 14f), 0, UiKit.dp(this@MainActivity, 14f), 0)
+            setOnClickListener { autoFindServerHost() }
+        }
+        hostRow.addView(btnFindHost, LinearLayout.LayoutParams(-2, UiKit.dp(this, 46f)).apply {
+            leftMargin = UiKit.dp(this@MainActivity, 8f)
+        })
+        connectRoot.addView(hostRow, LinearLayout.LayoutParams(-1, -2))
 
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -720,9 +738,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.33"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.34"
         } catch (_: Throwable) {
-            "1.33"
+            "1.34"
         }
     }
 
@@ -1524,9 +1542,9 @@ class MainActivity : Activity() {
             return
         }
 
-        val host = hostEt.text.toString().trim().ifEmpty {
-            NetUtil.serverHost(this).also { hostEt.setText(it) }
-        }
+        val rawHost = hostEt.text.toString().trim()
+        // v1.34: 빈칸·FALLBACK 뿐 아니라 핫스팟 서브넷과 다른 사설 IP 도 현재 Wi-Fi 기준으로 교정
+        val host = correctClientHost(rawHost)
 
         if (host.isEmpty()) {
             Toast.makeText(this, "서버 IP를 입력하세요", Toast.LENGTH_SHORT).show()
@@ -2226,11 +2244,17 @@ class MainActivity : Activity() {
         // (예전에는 무조건 핫스팟만 검사해서 '내장 우회' 상태에서 늘 실패로 보였다)
         val useEmbedded = XrayService.isCoreAlive() || XrayService.running ||
             XrayService.starting || XrayService.transitioning
-        if (!useEmbedded && host.isEmpty()) {
-            Toast.makeText(this, "IP를 입력하세요", Toast.LENGTH_SHORT).show()
-            return
+        val targetHost: String
+        if (useEmbedded) {
+            targetHost = EmbeddedXrayManager.DEFAULT_SOCKS_HOST
+        } else {
+            // v1.34: 테스트 전에도 연결과 같은 규칙으로 서버 IP 를 교정한다.
+            targetHost = correctClientHost(host)
+            if (targetHost.isEmpty()) {
+                Toast.makeText(this, "IP를 입력하세요", Toast.LENGTH_SHORT).show()
+                return
+            }
         }
-        val targetHost = if (useEmbedded) EmbeddedXrayManager.DEFAULT_SOCKS_HOST else host
         val targetPort = if (useEmbedded) EmbeddedXrayManager.DEFAULT_SOCKS_PORT else ServerService.PORT
         Toast.makeText(this, "테스트 중...", Toast.LENGTH_SHORT).show()
         Thread {
@@ -2238,7 +2262,7 @@ class MainActivity : Activity() {
                 val tcpResult = Socks5Test.tcp(this, targetHost, targetPort, bindWifi = !useEmbedded)
                 val udpResult = Socks5Test.udp(this, targetHost, targetPort, bindWifi = !useEmbedded)
                 val msg = StringBuilder()
-                msg.append(if (useEmbedded) "대상: 내장 코어 127.0.0.1:$targetPort" else "대상: $host:$targetPort")
+                msg.append(if (useEmbedded) "대상: 내장 코어 127.0.0.1:$targetPort" else "대상: $targetHost:$targetPort")
                 msg.append("\nTCP: ").append(tcpResult)
                 msg.append("\nUDP: ").append(udpResult)
                 if (useEmbedded) {
@@ -2269,27 +2293,87 @@ class MainActivity : Activity() {
         }.apply { isDaemon = true }.start()
     }
 
+    /**
+     * v1.34: [hostEt] 값이 비었거나 FALLBACK, 또는 현재 non-VPN Wi-Fi 와 서브넷이 다른
+     * 사설 IP 이면 현재 Wi-Fi 의 serverHost 로 교정한다. 변경은 로그에 남긴다.
+     */
+    private fun correctClientHost(rawInput: String): String {
+        val detected = NetUtil.serverHost(this)
+        val facts = NetUtil.currentWifiFacts(this)
+        val c = ServerHostPolicy.correction(rawInput, facts, detected)
+        if (c.changed) {
+            AppLog.i("ui", "서버 IP 자동 교정(${c.reason}): '${rawInput.ifEmpty { "(빈칸)" }}' → ${c.host}")
+            if (this::hostEt.isInitialized && c.host.isNotEmpty()) hostEt.setText(c.host)
+        }
+        return c.host
+    }
+
+    /** v1.34: [자동 찾기] — 백그라운드에서 1080 이 열린 핫스팟 서버 IP 를 찾아 주소칸에 채운다. */
+    private fun autoFindServerHost() {
+        if (!findingHost.compareAndSet(false, true)) return
+        if (this::btnFindHost.isInitialized) {
+            btnFindHost.isEnabled = false
+            btnFindHost.text = "찾는 중…"
+        }
+        Toast.makeText(this, "서버 IP를 찾는 중…", Toast.LENGTH_SHORT).show()
+        Thread {
+            var result: DiscoverResult? = null
+            try {
+                result = NetUtil.discoverServerHostDetailed(this)
+            } catch (t: Throwable) {
+                AppLog.e("ui", "자동 찾기 예외", t)
+            }
+            val r = result ?: DiscoverResult(NetUtil.serverHost(this), false)
+            AppLog.i("ui", "자동 찾기: host=${r.host} open=${r.portOpen} probed=${r.probed.joinToString(",")}")
+            runOnUiThread {
+                findingHost.set(false)
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (this::btnFindHost.isInitialized) {
+                    btnFindHost.isEnabled = true
+                    btnFindHost.text = "자동 찾기"
+                }
+                if (this::hostEt.isInitialized && r.host.isNotEmpty()) hostEt.setText(r.host)
+                val msg = if (r.portOpen) {
+                    "서버 발견: ${r.host}:${ServerService.PORT} (열림)"
+                } else {
+                    "포트 ${ServerService.PORT} 응답 없음 — ${r.host} 로 채웠습니다"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                refresh()
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /** v1.34: 서버 폰 자신의 핫스팟 IP 한 줄(잡힌 게 없으면 빈 문자열). */
+    private fun serverIpLine(): String {
+        val ips = NetUtil.localHotspotIps()
+        if (ips.isEmpty()) return ""
+        return "서버 IP: ${ips.first()}:${ServerService.PORT}"
+    }
+
     private fun syncStatusSummary() {
         if (isConnecting) return
         val srvOn = ServerService.running
         val vpnOn = BraveVPNService.running
         val wgOn = WireGuardService.running
         val activeMode = BraveVPNService.currentActiveMode
+        val ipLine = if (srvOn) serverIpLine() else ""
+        fun desc(vararg lines: String): String = lines.filter { it.isNotEmpty() }.joinToString("\n")
 
         when {
             srvOn && vpnOn && activeMode == "local" -> updateStatus(
                 "서버 + 이 폰 보호 실행 중",
-                "SSID: ${LocalHotspot.ssid} | PW: ${LocalHotspot.pass}\n이 폰 방화벽·광고차단·DNS 독립 활성",
+                desc("SSID: ${LocalHotspot.ssid} | PW: ${LocalHotspot.pass}", ipLine, "이 폰 방화벽·광고차단·DNS 독립 활성"),
                 Color.parseColor("#1565C0")
             )
             srvOn && vpnOn -> updateStatus(
                 "서버 + 클라이언트 VPN 실행 중",
-                "SSID: ${LocalHotspot.ssid} | 모드: ${activeMode.uppercase()}",
+                desc("SSID: ${LocalHotspot.ssid} | 모드: ${activeMode.uppercase()}", ipLine),
                 Color.parseColor("#1565C0")
             )
             srvOn -> updateStatus(
                 "서버 실행 중",
-                "SSID: ${LocalHotspot.ssid}\nPW: ${LocalHotspot.pass}",
+                desc("SSID: ${LocalHotspot.ssid}", "PW: ${LocalHotspot.pass}", ipLine),
                 Color.parseColor("#1565C0")
             )
             vpnOn && activeMode == "local" -> updateStatus(
