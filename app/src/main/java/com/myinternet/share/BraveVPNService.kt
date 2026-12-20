@@ -289,10 +289,13 @@ class BraveVPNService : VpnService() {
                 .setMtu(1420)
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
-            // 이 VPN 이 실제로 타는 기반 망을 시스템에 알린다(핫스팟 Wi-Fi 고정 시).
-            if (wifiNet != null) {
-                try { builder.setUnderlyingNetworks(arrayOf(wifiNet)) } catch (_: Throwable) {}
-            }
+            // v1.33: builder.setUnderlyingNetworks(arrayOf(wifiNet)) 을 호출하지 않는다.
+            //   핫스팟 Wi-Fi 는 NET_CAPABILITY_INTERNET/VALIDATED 가 없어서, 이를 VPN 의 기반 망으로
+            //   알리면 Android 가 이 VPN 자체를 "인터넷 불가"로 판정한다 → 크롬 등 일반 앱이
+            //   VPN 으로 트래픽을 보내지 않거나 오프라인으로 처리해 인터넷이 안 된다.
+            //   기반 망을 지정하지 않으면 시스템 기본 망(셀룰러, 검증됨)을 기반으로 잡혀 VPN 이 정상
+            //   인터넷 가능 망으로 유지되고, 서버(핫스팟)로 나가는 소켓은 아래 bindProcessToNetwork(wifiNet)
+            //   으로 이 프로세스(hev 네이티브 + LatencyProbe)만 Wi-Fi 에 고정한다.
 
             // 이 폰 보호 VPN + 내장 우회 직결 경로:
             //  방화벽·광고차단이 모두 꺼져 있으면 TunFirewallBridge·Socks5Server(자바 2단 복사)를

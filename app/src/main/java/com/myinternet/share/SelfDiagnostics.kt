@@ -80,27 +80,20 @@ object SelfDiagnostics {
             }
         )
 
-        // 3) 내장 코어
+        // 3) 내장 코어 — v1.33: 프로필이 저장돼 있기만 한 '꺼짐'(한국/원격 클라이언트)은 오탐 FAIL 아님.
         val coreAlive = XrayService.isCoreAlive()
         val coreBusy = XrayService.starting || XrayService.transitioning
         val socksOpen = isPortOpen(EmbeddedXrayManager.DEFAULT_SOCKS_HOST, EmbeddedXrayManager.DEFAULT_SOCKS_PORT, 400)
         checks.add(
-            when {
-                coreAlive -> DiagCheck("core", "내장 코어", CheckState.OK, "${XrayService.activeProfileName} 실행 중")
-                coreBusy -> DiagCheck(
-                    "core", "내장 코어", CheckState.WARN,
-                    "시작·전환 중입니다(잠시 후 다시 진단)", FixAction.NONE
-                )
-                XrayService.lastError.isNotEmpty() -> DiagCheck(
-                    "core", "내장 코어", CheckState.FAIL,
-                    XrayService.lastError.take(140), FixAction.RESTART_CORE
-                )
-                active != null -> DiagCheck(
-                    "core", "내장 코어", CheckState.FAIL,
-                    "꺼져 있습니다", FixAction.START_CORE
-                )
-                else -> DiagCheck("core", "내장 코어", CheckState.SKIP, "프로필이 없어 확인하지 않았습니다")
-            }
+            CoreDiagPolicy.classify(
+                coreAlive = coreAlive,
+                coreBusy = coreBusy,
+                activeProfileName = XrayService.activeProfileName,
+                lastError = XrayService.lastError,
+                hasActiveProfile = active != null,
+                tunnelRunning = BraveVPNService.running,
+                tunnelMode = BraveVPNService.currentActiveMode
+            )
         )
 
         // 4) 로컬 SOCKS5 포트 (코어가 살아 있으면 반드시 열려 있어야 한다)
