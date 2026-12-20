@@ -350,9 +350,24 @@ class BraveVPNService : VpnService() {
             //   핫스팟 Wi-Fi 는 NET_CAPABILITY_INTERNET/VALIDATED 가 없어서, 이를 VPN 의 기반 망으로
             //   알리면 Android 가 이 VPN 자체를 "인터넷 불가"로 판정한다 → 크롬 등 일반 앱이
             //   VPN 으로 트래픽을 보내지 않거나 오프라인으로 처리해 인터넷이 안 된다.
-            //   기반 망을 지정하지 않으면 시스템 기본 망(셀룰러, 검증됨)을 기반으로 잡혀 VPN 이 정상
-            //   인터넷 가능 망으로 유지되고, 서버(핫스팟)로 나가는 소켓은 아래 bindProcessToNetwork(wifiNet)
-            //   으로 이 프로세스(hev 네이티브 + LatencyProbe)만 Wi-Fi 에 고정한다.
+            //
+            // v1.37: 원격 클라이언트(udp/tcp)는 기반 망을 빈 배열(emptyArray)로 '독립' 선언한다.
+            //   v1.33 처럼 기본값(null)으로 두면 Android 가 유일한 물리 망인 핫스팟 Wi-Fi
+            //   (AndroidShare_xxxx, NOT_VALIDATED)를 VPN 의 기반 망으로 상속해, 모바일 데이터가 없는
+            //   클라이언트 폰에서는 VPN 전체가 '인터넷 불가'로 판정된다. emptyArray 로 상속을 끊으면
+            //   ConnectivityService 가 VPN 터널 자체로 인터넷 검증(generate_204)을 수행해 VALIDATED 로 인정한다.
+            //   이 앱은 addDisallowedApplication(packageName) 로 VPN 예외이고, 아래 bindProcessToNetwork(wifiNet)
+            //   으로 hev 네이티브 소켓·LatencyProbe 만 핫스팟 Wi-Fi 로 고정하므로 서버 통신에는 영향이 없다.
+            //   local(이 폰 보호 VPN)은 기존처럼 호출하지 않아(기본 null) 일반 Wi-Fi/셀룰러를 그대로 따른다.
+            if (ClientNetworkPolicy.shouldSetEmptyUnderlyingNetworks(mode)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    builder.setUnderlyingNetworks(emptyArray())
+                    AppLog.i(
+                        "vpn",
+                        "원격 클라이언트: 모바일 데이터 없는 기기 대응 — 기반 망 독립(emptyArray)으로 설정해 자체 인터넷 검증 허용"
+                    )
+                }
+            }
 
             // 이 폰 보호 VPN + 내장 우회 직결 경로:
             //  방화벽·광고차단이 모두 꺼져 있으면 TunFirewallBridge·Socks5Server(자바 2단 복사)를

@@ -49,12 +49,12 @@ class V136RelayAndWifiStopTest {
     }
 
     @Test
-    fun versionIs136() {
+    fun versionIs137() {
         val g = listOf(File("build.gradle.kts"), File("app/build.gradle.kts"))
             .firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 19"))
-        assertTrue(src.contains("versionName = \"1.36\""))
+        assertTrue(src.contains("versionCode = 20"))
+        assertTrue(src.contains("versionName = \"1.37\""))
     }
 }

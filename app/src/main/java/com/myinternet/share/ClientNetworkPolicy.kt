@@ -74,6 +74,21 @@ object ClientNetworkPolicy {
         isRemoteClientMode(mode) && isRemoteTargetHost(host)
 
     /**
+     * v1.37: 원격 클라이언트 VPN 이 기반 망을 비워 선언(builder.setUnderlyingNetworks(emptyArray()))해야 하는가.
+     *
+     * 배경: 유심/모바일 데이터가 없는 클라이언트 폰(예: 갤럭시 노트20 SM-N981N)은 인터넷 없는
+     * 핫스팟 Wi-Fi(AndroidShare_xxxx, NOT_VALIDATED) 하나만 연결돼 있다. 기반 망을 지정하지 않으면
+     * (기본값 null = 물리 망 상속) Android 가 이 NOT_VALIDATED 핫스팟 Wi-Fi 를 VPN 의 기반 망으로
+     * 상속해 VPN 전체를 '인터넷 불가(NO_INTERNET)'로 판정하고, 크롬·일반 앱이 요청 자체를 보내지 않는다.
+     * 원격 클라이언트(udp/tcp)에서는 빈 배열(emptyArray)로 상속을 끊어 ConnectivityService 가
+     * VPN 터널 자체로 인터넷 검증(generate_204)을 수행해 VALIDATED 망으로 인정하게 한다.
+     *
+     * local(이 폰 보호 VPN)은 false — setUnderlyingNetworks 를 호출하지 않아(기본 null)
+     * 일반 Wi-Fi/셀룰러를 그대로 따른다.
+     */
+    fun shouldSetEmptyUnderlyingNetworks(mode: String?): Boolean = isRemoteClientMode(mode)
+
+    /**
      * 후보 점수. Wi-Fi 가 아니거나 VPN 이면 null(부적격).
      * 같은 서브넷/게이트웨이(+100) ≫ 기본 라우트(+20) > 인터넷 capability(+10).
      * 핫스팟 Wi-Fi 는 INTERNET capability 가 없어도 서브넷이 맞으면 최우선으로 뽑힌다.
