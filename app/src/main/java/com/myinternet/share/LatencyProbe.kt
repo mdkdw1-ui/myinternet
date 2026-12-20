@@ -3,6 +3,7 @@ package com.myinternet.share
 import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import javax.net.SocketFactory
 
 /**
  * 실시간 지연시간 측정. (v1.23)
@@ -32,18 +33,23 @@ object LatencyProbe {
     /**
      * SOCKS5 프록시를 거쳐 목적지까지의 지연(ms).
      * 실패하면 ms = -1 과 이유를 돌려준다(화면은 "—" 로 표시).
+     *
+     * v1.32: [socketFactory] — 원격 핫스팟 클라이언트에서는 서버와 같은 Wi-Fi 로 묶인
+     *   Network.socketFactory 를 넘겨, 셀룰러 기본 망으로 접속해 프록시 접속 거부/시간 초과가
+     *   나지 않게 한다. null 이면 기존처럼 기본 소켓을 쓴다.
      */
     fun viaSocks(
         proxyHost: String,
         proxyPort: Int,
         targetHost: String = DEFAULT_TARGET_HOST,
         targetPort: Int = DEFAULT_TARGET_PORT,
-        timeoutMs: Int = 4000
+        timeoutMs: Int = 4000,
+        socketFactory: SocketFactory? = null
     ): Sample {
         val label = "$targetHost:$targetPort"
         var socket: Socket? = null
         return try {
-            val sock = Socket()
+            val sock: Socket = socketFactory?.createSocket() ?: Socket()
             socket = sock
             sock.tcpNoDelay = true
             sock.connect(InetSocketAddress(proxyHost, proxyPort), timeoutMs)

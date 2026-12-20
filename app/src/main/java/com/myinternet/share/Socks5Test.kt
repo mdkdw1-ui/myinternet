@@ -1,32 +1,23 @@
 package com.myinternet.share
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.InputStreamReader
 import java.net.*
-import javax.net.SocketFactory
 
 object Socks5Test {
-    private fun getWifiSocketFactory(ctx: Context): SocketFactory? {
-        try {
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            for (n in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(n) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    return n.socketFactory
-                }
-            }
-        } catch (_: Throwable) {}
-        return null
-    }
+    /**
+     * v1.32: 아무 Wi-Fi 나 고르지 않고, 테스트 대상 host 와 같은 서브넷/게이트웨이의
+     * non-VPN Wi-Fi 를 고른다 (인터넷 capability 없는 핫스팟 Wi-Fi 포함).
+     */
+    private fun getWifiNetwork(ctx: Context, host: String): android.net.Network? =
+        NetUtil.findWifiNetwork(ctx, host)
 
     fun tcp(ctx: Context?, host: String, port: Int, bindWifi: Boolean = true): String {
         var s: Socket? = null
         return try {
-            val factory = if (bindWifi) ctx?.let { getWifiSocketFactory(it) } else null
+            val factory = if (bindWifi) ctx?.let { getWifiNetwork(it, host)?.socketFactory } else null
             val sock: Socket = factory?.createSocket() ?: Socket()
             s = sock
             sock.connect(InetSocketAddress(host, port), 5000)
@@ -58,7 +49,7 @@ object Socks5Test {
         var s: Socket? = null
         var ds: DatagramSocket? = null
         return try {
-            val factory = if (bindWifi) ctx?.let { getWifiSocketFactory(it) } else null
+            val factory = if (bindWifi) ctx?.let { getWifiNetwork(it, host)?.socketFactory } else null
             val sock: Socket = factory?.createSocket() ?: Socket()
             s = sock
             sock.connect(InetSocketAddress(host, port), 5000)
@@ -81,24 +72,18 @@ object Socks5Test {
             )
             val hdr = byteArrayOf(0, 0, 0, 1, 8, 8, 8, 8, 0, 53)
             val pkt = hdr + dns
-            ds = DatagramSocket()
+            val dg = DatagramSocket()
+            ds = dg
             try {
                 if (bindWifi && ctx != null) {
-                    val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                    for (n in cm.allNetworks) {
-                        val caps = cm.getNetworkCapabilities(n) ?: continue
-                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                            n.bindSocket(ds)
-                            break
-                        }
-                    }
+                    getWifiNetwork(ctx, host)?.bindSocket(dg)
                 }
             } catch (_: Throwable) {}
-            ds.soTimeout = 4000
-            ds.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(host), up))
+            dg.soTimeout = 4000
+            dg.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(host), up))
             val buf = ByteArray(2048)
             val rp = DatagramPacket(buf, buf.size)
-            ds.receive(rp)
+            dg.receive(rp)
             "OK (응답 ${rp.length}바이트)"
         } catch (e: Exception) {
             "실패: ${e.javaClass.simpleName} ${e.message}"

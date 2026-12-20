@@ -162,6 +162,8 @@ class MainActivity : Activity() {
     private var lastLatencyProbeAt = 0L
     private val latencyProbing = java.util.concurrent.atomic.AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
+    /** v1.32: [연결 끊기]→앱 종료 시퀀스가 이미 시작됐는가(중복 예약 방지). */
+    @Volatile private var appExitStarted = false
 
     private val timeoutRunnable = Runnable {
         if (isConnecting) {
@@ -718,9 +720,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.31"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.32"
         } catch (_: Throwable) {
-            "1.31"
+            "1.32"
         }
     }
 
@@ -1249,6 +1251,7 @@ class MainActivity : Activity() {
     }
 
     private fun exitApplicationCompletely() {
+        if (appExitStarted) return
         Toast.makeText(
             this,
             "모든 연결을 종료하고 앱을 닫습니다...",
@@ -1280,12 +1283,41 @@ class MainActivity : Activity() {
             } else {
                 stopService(Intent(this, WireGuardService::class.java))
             }
+            try {
+                (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.bindProcessToNetwork(null)
+            } catch (_: Throwable) {}
         } catch (_: Throwable) {}
 
+        beginAppExit()
+    }
+
+    /**
+     * v1.32: 모든 연결을 끊은 뒤 앱도 완전히 종료한다.
+     * 기존 checkAndKill() 패턴 — 300ms 뒤 첫 확인, 250ms 간격 최대 6회까지
+     * 활성 서비스가 내려가기를 기다린 뒤 finishAndRemoveTask() + killProcess().
+     */
+    private fun beginAppExit() {
+        if (appExitStarted) return
+        appExitStarted = true
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                ?.bindProcessToNetwork(null)
+        } catch (_: Throwable) {}
         var tries = 0
         fun checkAndKill() {
-            val busy = BraveVPNService.running || WireGuardService.running || ServerService.running || XrayService.running || OpenVpnController.isActive()
-            if (!busy || tries >= 6) {
+            val busy = AppExitPolicy.isBusy(
+                braveVpn = BraveVPNService.running,
+                wireGuard = WireGuardService.running,
+                hotspotServer = ServerService.running,
+                embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || XrayService.isCoreAlive(),
+                tempOpenVpn = OpenVpnController.isActive()
+            )
+            if (AppExitPolicy.nextAction(busy, tries) == ExitAction.EXIT) {
+                try {
+                    (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                        ?.bindProcessToNetwork(null)
+                } catch (_: Throwable) {}
                 try {
                     finishAndRemoveTask()
                 } catch (_: Throwable) {
@@ -1294,10 +1326,10 @@ class MainActivity : Activity() {
                 android.os.Process.killProcess(android.os.Process.myPid())
             } else {
                 tries++
-                uiHandler.postDelayed({ checkAndKill() }, 250)
+                uiHandler.postDelayed({ checkAndKill() }, AppExitPolicy.POLL_INTERVAL_MS)
             }
         }
-        uiHandler.postDelayed({ checkAndKill() }, 300)
+        uiHandler.postDelayed({ checkAndKill() }, AppExitPolicy.FIRST_CHECK_DELAY_MS)
     }
 
     private fun startStatsUpdater() {
@@ -1399,7 +1431,9 @@ class MainActivity : Activity() {
             if (mode == "local" || mode.isEmpty()) {
                 return EmbeddedXrayManager.DEFAULT_SOCKS_HOST to EmbeddedXrayManager.DEFAULT_SOCKS_PORT
             }
-            val host = hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+            val host = BraveVPNService.activeHostText.ifEmpty {
+                hostEt.text.toString().trim().ifEmpty { NetUtil.serverHost(this) }
+            }
             if (host.isNotEmpty()) return host to ServerService.PORT
             return null
         }
@@ -1422,7 +1456,12 @@ class MainActivity : Activity() {
         lastLatencyProbeAt = now
         Thread {
             try {
-                val sample = LatencyProbe.viaSocks(target.first, target.second)
+                // v1.32: 원격 핫스팟 클라이언트(host != 127.0.0.1)면 서버와 같은 Wi-Fi 로
+                //   묶인 소켓으로 프로브해 셀룰러 기본 망으로 새어 '접속 거부/시간 초과'가 나지 않게 한다.
+                val factory = if (ClientNetworkPolicy.shouldBindWifi(BraveVPNService.currentActiveMode, target.first)) {
+                    NetUtil.findWifiSocketFactory(this, target.first)
+                } else null
+                val sample = LatencyProbe.viaSocks(target.first, target.second, socketFactory = factory)
                 LatencyMonitor.report(sample)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
@@ -2290,6 +2329,7 @@ class MainActivity : Activity() {
                 braveVpn = vpnOn,
                 wireGuard = wgOn,
                 hotspotServer = srvOn,
+                localHotspot = LocalHotspot.isActive(),
                 embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || coreAlive,
                 tempOpenVpn = ovActive,
                 connecting = isConnecting || OpenVpnController.isConnecting() ||
@@ -2793,6 +2833,7 @@ class MainActivity : Activity() {
         braveVpn = BraveVPNService.running,
         wireGuard = WireGuardService.running,
         hotspotServer = ServerService.running,
+        localHotspot = LocalHotspot.isActive(),
         embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || XrayService.isCoreAlive(),
         tempOpenVpn = OpenVpnController.isActive(),
         connecting = isConnecting || OpenVpnController.isConnecting() ||
@@ -2803,11 +2844,13 @@ class MainActivity : Activity() {
      * 상단 우측 [연결 끊기]: 살아 있는 모든 연결(임시 OpenVPN · 이 폰 보호 VPN · WireGuard ·
      * 내장 우회 Xray · 핫스팟 ServerService)을 정해진 순서로 안전하게 종료한다.
      * v1.30: 아직 시작 단계(예약된 지연 시작·자동 찾기·권한 대기)인 작업도 함께 취소한다.
+     * v1.32: 로컬 핫스팟까지 포함해 모두 정리하고 프로세스 네트워크 고정을 해제한 뭐
+     *        앱 자체도 finishAndRemoveTask() + killProcess() 로 완전히 종료한다.
      */
     private fun disconnectAllConnections() {
+        if (appExitStarted) return
         val flags = currentConnectionFlags()
         val plan = ConnectionStopPolicy.plan(flags)
-        val pendingOnly = !plan.needed && flags.connecting
         // 예약된 시작·임시 OpenVPN 자동 찾기·지연 연결을 먼저 모두 무효화한다.
         tempAutoCancel.set(true)
         tempConnectSeq.cancel()
@@ -2820,15 +2863,8 @@ class MainActivity : Activity() {
         vpnStartGate.cancel()
         pendingVpnStart = false
         tempProgressText = ""
-        if (!plan.needed) {
-            if (pendingOnly) {
-                updateStatus("대기 중", "예약된 연결을 취소했습니다", UiKit.IDLE)
-                Toast.makeText(this, "예약된 연결을 취소했습니다.", Toast.LENGTH_SHORT).show()
-                refresh()
-                syncTempOpenVpnCard()
-            } else {
-                Toast.makeText(this, "끊을 연결이 없습니다.", Toast.LENGTH_SHORT).show()
-            }
+        if (!plan.needed || !plan.exitApp) {
+            Toast.makeText(this, "끊을 연결이 없습니다.", Toast.LENGTH_SHORT).show()
             return
         }
         isConnecting = false
@@ -2863,17 +2899,17 @@ class MainActivity : Activity() {
 
         lastTx = 0L
         lastRx = 0L
-        updateStatus("대기 중", "모든 연결을 끊었습니다", UiKit.IDLE)
-        Toast.makeText(this, "모든 연결을 끊었습니다.", Toast.LENGTH_SHORT).show()
+        // v1.32: 터널·프로세스에 남은 Wi-Fi 네트워크 고정을 먼저 원복한다.
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                ?.bindProcessToNetwork(null)
+        } catch (_: Throwable) {}
 
-        // 남아 있는 터널·프로세스 바인딩이 있으면 한 번 더 정리한다.
-        uiHandler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            try { (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).bindProcessToNetwork(null) } catch (_: Throwable) {}
-            refresh()
-            syncXrayCard()
-            syncTempOpenVpnCard()
-        }, 600)
+        // v1.32: 상단 [연결 끊기]는 모든 연결을 정리한 뒤 앱 자체도 완전히 종료한다.
+        AppLog.i("ui", "상단 [연결 끊기] → 모든 연결 종료 후 앱 종료")
+        updateStatus("종료 중...", "모든 연결을 끊고 앱을 종료합니다", UiKit.IDLE)
+        Toast.makeText(this, "모든 연결을 끊고 앱을 종료합니다.", Toast.LENGTH_SHORT).show()
+        beginAppExit()
     }
 
     // ── 차단 우회용 임시 OpenVPN UI/자동화 ────────────────────────────

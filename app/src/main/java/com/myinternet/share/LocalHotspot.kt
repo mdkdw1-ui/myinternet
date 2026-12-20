@@ -18,6 +18,9 @@ object LocalHotspot {
     @Volatile private var stopRequested = false
     @Volatile private var onStoppedCallback: (() -> Unit)? = null
 
+    /** v1.32: 로컬 핫스팟이 켜져 있거나 켜지는 중인가(연결 끊기 대상 판정). */
+    fun isActive(): Boolean = reservation != null || state == "실행 중" || state == "시작 중"
+
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
     fun start(context: Context, onStoppedUi: (() -> Unit)? = null, onDone: (Boolean) -> Unit) {

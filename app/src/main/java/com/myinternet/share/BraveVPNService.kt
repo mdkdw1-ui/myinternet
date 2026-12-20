@@ -65,6 +65,8 @@ class BraveVPNService : VpnService() {
     @Volatile private var tunnelEpoch = 0
     /** 다시 붙일 때 쓰는 마지막 접속 호스트(로컬 모드는 항상 127.0.0.1). */
     private var activeHost = "127.0.0.1"
+    /** v1.32: 원격 클라이언트 모드에서 프로세스 기본 망으로 고정한 Wi-Fi 네트워크. */
+    @Volatile private var boundWifiNetwork: Network? = null
     private val PREFS_NAME = "vpn_prefs"
     private val KEY_HOST = "last_host"
     private val KEY_MODE = "last_mode"
@@ -268,11 +270,29 @@ class BraveVPNService : VpnService() {
             System.setProperty("java.io.tmpdir", filesDir.absolutePath)
             Class.forName("hev.htproxy.TProxyService")
 
+            // v1.32: 원격 핫스팟 클라이언트(udp/tcp, host != 127.0.0.1)에서는 서버와 같은
+            //   Wi-Fi 네트워크를 찾아 둔다. 핫스팟 Wi-Fi 는 인터넷 capability 가 없어
+            //   Android 기본 망이 셀룰러로 잡히기 때문에, 이 Wi-Fi 로 프로세스 소켓을 묶지
+            //   않으면 hev 네이티브 소켓과 LatencyProbe 가 10.x/192.168.x 서버에 닿지 못한다.
+            val needWifiBind = ClientNetworkPolicy.shouldBindWifi(mode, host)
+            val wifiNet = if (needWifiBind) NetUtil.findWifiNetwork(this, host) else null
+            if (needWifiBind) {
+                if (wifiNet != null) {
+                    AppLog.i("vpn", "원격 클라이언트: 서버($host)와 같은 Wi-Fi 네트워크를 기반 망으로 고정합니다")
+                } else {
+                    AppLog.i("vpn", "원격 클라이언트: 서버($host)로 가는 Wi-Fi 를 찾지 못했습니다(기본 망 사용)")
+                }
+            }
+
             val builder = Builder()
                 .setSession(if (mode == "local") "MyInternet-Guard" else "MyInternet")
                 .setMtu(1420)
                 .addAddress("198.18.0.1", 32)
                 .addDnsServer("198.18.0.2")
+            // 이 VPN 이 실제로 타는 기반 망을 시스템에 알린다(핫스팟 Wi-Fi 고정 시).
+            if (wifiNet != null) {
+                try { builder.setUnderlyingNetworks(arrayOf(wifiNet)) } catch (_: Throwable) {}
+            }
 
             // 이 폰 보호 VPN + 내장 우회 직결 경로:
             //  방화벽·광고차단이 모두 꺼져 있으면 TunFirewallBridge·Socks5Server(자바 2단 복사)를
@@ -345,6 +365,31 @@ class BraveVPNService : VpnService() {
             pfd = fd
             // 터널이 살아 있는 동안 프로세스가 절전으로 재워지지 않게 CPU·Wi-Fi 를 잡아 둔다.
             acquireKeepAwake()
+
+            // v1.32: 원격 클라이언트 모드에서는 이 프로세스의 Java 소켓(LatencyProbe 등)과
+            //   hev-socks5-tunnel 네이티브 소켓이 모두 서버가 있는 Wi-Fi 로 나가도록
+            //   프로세스 기본 망을 고정한다. 로컬 모드·Wi-Fi 없음이면 기본 망(null)으로 원복.
+            if (needWifiBind) {
+                val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (wifiNet != null && cm != null) {
+                    try {
+                        cm.bindProcessToNetwork(wifiNet)
+                        boundWifiNetwork = wifiNet
+                        AppLog.i("vpn", "프로세스 기본 망을 Wi-Fi(${describeNetwork(wifiNet)})로 고정했습니다")
+                    } catch (t: Throwable) {
+                        AppLog.e("vpn", "Wi-Fi 네트워크 고정 실패", t)
+                    }
+                } else {
+                    try { cm?.bindProcessToNetwork(null) } catch (_: Throwable) {}
+                    boundWifiNetwork = null
+                }
+            } else {
+                try {
+                    (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                        ?.bindProcessToNetwork(null)
+                } catch (_: Throwable) {}
+                boundWifiNetwork = null
+            }
 
             var targetHost = host
             var targetPort = ServerService.PORT
@@ -440,6 +485,7 @@ class BraveVPNService : VpnService() {
             AppLog.i(
                 "vpn",
                 "터널 시작: host=$targetHost:$targetPort mode=$mode 직결=$xrayDirect mtu=1420 " +
+                    "wifi=${if (needWifiBind) (if (wifiNet != null) "bound" else "none") else "-"} " +
                     "fw=${FirewallManager.summaryText(this)} split=${routingPlan.summary()}"
             )
             startStats(host, mode)
@@ -517,19 +563,37 @@ class BraveVPNService : VpnService() {
     private fun registerNetworkWatch() {
         unregisterNetworkWatch()
         val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val sb = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
+        if (ClientNetworkPolicy.isRemoteClientMode(currentActiveMode)) {
+            // v1.32: 원격 클라이언트는 인터넷 capability 가 없는 핫스팟 Wi-Fi 에 붙으므로
+            //   INTERNET 을 요구하지 않고 Wi-Fi 망 자체의 등장/소실만 감시한다.
+            //   (셀룰러 등장/변경 때문에 불필요한 재연결이 돌지 않는 부수 효과도 있다)
+            sb.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        } else {
+            sb.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        val request = sb.build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 baseNets.add(network)
+                val remote = ClientNetworkPolicy.isRemoteClientMode(currentActiveMode)
                 if (!netBaselineSet) {
                     // 등록 직후의 현재 망은 '기준'으로만 기록하고 복구를 트리거하지 않는다.
                     netBaselineSet = true
+                    if (remote && boundWifiNetwork == null) {
+                        // v1.32: 원격 클라이언트가 Wi-Fi 없이 시작했다가 Wi-Fi 가 등장한 경우
+                        //   첫 콜백을 기준으로 삼아 삼키지 말고 그 Wi-Fi 로 다시 붙게 한다.
+                        lastRecoveryAt = 0L
+                        scheduleNetworkRecovery("원격 클라이언트: Wi-Fi 등장(${describeNetwork(network)})")
+                    }
                     return
                 }
                 if (SystemClock.elapsedRealtime() - netWatchRegisteredAt < 3000) return
+                if (remote && boundWifiNetwork != network) {
+                    // v1.32: 다른/새 Wi-Fi 로 바뀌면 즉시 다시 붙어 새 Wi-Fi 에 고정한다.
+                    lastRecoveryAt = 0L
+                }
                 scheduleNetworkRecovery("기반 네트워크 등장(${describeNetwork(network)})")
             }
 
@@ -700,9 +764,14 @@ class BraveVPNService : VpnService() {
                             try {
                                 if (!running) return@healthLoop
                                 val target = healthProbeTarget(host, mode)
+                                // v1.32: 원격 클라이언트면 항상 서버와 같은 Wi-Fi 로 프로브한다.
+                                val probeFactory = if (ClientNetworkPolicy.shouldBindWifi(mode, target.first)) {
+                                    NetUtil.findWifiSocketFactory(this@BraveVPNService, target.first)
+                                } else null
                                 val sample = LatencyProbe.viaSocks(
                                     target.first, target.second,
-                                    timeoutMs = HEALTH_PROBE_TIMEOUT_MS
+                                    timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
+                                    socketFactory = probeFactory
                                 )
                                 if (!running) return@healthLoop
                                 val now = SystemClock.elapsedRealtime()
@@ -775,6 +844,12 @@ class BraveVPNService : VpnService() {
     private fun stopTunnelLocked() {
         unregisterNetworkWatch()
         releaseKeepAwake()
+        // v1.32: 원격 클라이언트에서 고정한 프로세스 기본 망을 원래대로 되돌린다.
+        try {
+            (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                ?.bindProcessToNetwork(null)
+        } catch (_: Throwable) {}
+        boundWifiNetwork = null
         statsThread?.interrupt()
         statsThread = null
         running = false
@@ -857,7 +932,8 @@ class BraveVPNService : VpnService() {
         fun healthSummary(): String {
             val svc = instance ?: return "vpn=off"
             val wd = svc.healthWatchdog
-            return "health=${wd.health.name} fail=${wd.consecutiveFailures} latency=${wd.lastLatencyMs}ms"
+            val wifi = if (svc.boundWifiNetwork != null) "wifi=bound" else "wifi=default"
+            return "health=${wd.health.name} fail=${wd.consecutiveFailures} latency=${wd.lastLatencyMs}ms $wifi"
         }
 
         private const val HEALTH_PROBE_TIMEOUT_MS = 3500

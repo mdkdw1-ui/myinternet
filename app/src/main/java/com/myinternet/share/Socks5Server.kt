@@ -73,15 +73,25 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         dohCooldownUntil = 0L
     }
 
+    private companion object {
+        /**
+         * v1.32: hev-socks5-tunnel 의 misc.read-write-timeout(300초)보다 아주 살짝 길게 둔다.
+         * 90초/30초처럼 짧으면 유휴 뒤 다음 패킷·요청이 서버 쪽에서 먼저 끊겨 '끊김'처럼 보인다.
+         */
+        const val TCP_IDLE_TIMEOUT_MS = 310_000
+        const val UDP_IDLE_TIMEOUT_MS = 330_000L
+    }
+
     fun start() {
         val ss = ServerSocket()
         ss.reuseAddress = true
-        val addr = if (bindHost.isNullOrBlank()) InetSocketAddress(port) else InetSocketAddress(bindHost, port)
+        // v1.32: 핫스팟 클라이언트(다른 폰의 Wi-Fi)에서도 붙을 수 있도록 IPv4 전체 대역(0.0.0.0)에 연다.
+        val addr = if (bindHost.isNullOrBlank()) InetSocketAddress("0.0.0.0", port) else InetSocketAddress(bindHost, port)
         ss.bind(addr)
         server = ss
         boundPort = ss.localPort
         running = true
-        AppLog.i("srv", "SOCKS5 서버 시작 ${bindHost ?: "*"}:$boundPort")
+        AppLog.i("srv", "SOCKS5 서버 시작 ${bindHost ?: "0.0.0.0"}:$boundPort")
         try {
             if (FeatureFlags.isEnabled(App.instance, FeatureFlags.ADBLOCK_ENABLED)) {
                 thread(isDaemon = true) { AdBlockFilterManager.load(App.instance) }
@@ -367,7 +377,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
             if (rv != 5 || rr != 0) {
                 throw Exception("업스트림 CONNECT 거부($rr)")
             }
-            s.soTimeout = 90_000
+            s.soTimeout = TCP_IDLE_TIMEOUT_MS
             return s
         } catch (e: Exception) {
             try { s.close() } catch (_: Exception) {}
@@ -431,7 +441,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         s.tcpNoDelay = true
                         s.keepAlive = true
                         s.connect(InetSocketAddress(a, dport), 4000)
-                        s.soTimeout = 90_000
+                        s.soTimeout = TCP_IDLE_TIMEOUT_MS
                         r = s
                         break
                     } catch (e: Exception) {
@@ -460,7 +470,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
         activeTcp.incrementAndGet()
         activeSockets.add(rs)
         try {
-            c.soTimeout = 90_000
+            c.soTimeout = TCP_IDLE_TIMEOUT_MS
             reply(o, 0)
             val remoteEndedCleanly = AtomicBoolean(false)
             val remoteErrored = AtomicBoolean(false)
@@ -558,7 +568,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         us.receive(p)
                         lastActive.set(System.currentTimeMillis())
                     } catch (_: SocketTimeoutException) {
-                        if (System.currentTimeMillis() - lastActive.get() > 25000) break
+                        if (System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                         continue
                     }
 
@@ -619,7 +629,8 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(buf, idx, end - idx)
                         sp.address = dst
                         sp.port = dp
-                        us.send(sp)
+                        // 한 목적지로의 전송 실패(라우팅 없음 등)가 UDP 릴레이 전체를 죽이지 않게 한다.
+                        try { us.send(sp) } catch (_: Exception) { continue }
                     } else if (clientPort != -1) {
                         val a = p.address.address
                         val hl = 4 + a.size + 2
@@ -633,7 +644,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(buf, st, hl + len)
                         sp.address = clientAddr
                         sp.port = clientPort
-                        us.send(sp)
+                        try { us.send(sp) } catch (_: Exception) { continue }
                     }
                 }
             } catch (_: Exception) {
@@ -649,7 +660,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                 try {
                     if (i.read() < 0) break
                 } catch (_: SocketTimeoutException) {
-                    if (us.isClosed || System.currentTimeMillis() - lastActive.get() > 30000) break
+                    if (us.isClosed || System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                 }
             }
         } catch (_: Exception) {
@@ -752,7 +763,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                             us.receive(p)
                             lastActive.set(System.currentTimeMillis())
                         } catch (_: SocketTimeoutException) {
-                            if (System.currentTimeMillis() - lastActive.get() > 25_000) break
+                            if (System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                             continue
                         }
                         val prevPort = clientPort.get()
@@ -818,7 +829,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(forwardBuf, 0, forwardLen)
                         sp.address = upRelayAddr
                         sp.port = rbndPort
-                        upUs.send(sp)
+                        try { upUs.send(sp) } catch (_: Exception) { continue }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -841,7 +852,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                             upUs.receive(p)
                             lastActive.set(System.currentTimeMillis())
                         } catch (_: SocketTimeoutException) {
-                            if (System.currentTimeMillis() - lastActive.get() > 25_000) break
+                            if (System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                             continue
                         }
                         val cPort = clientPort.get()
@@ -874,7 +885,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                         sp.setData(outBuf, 0, outLen)
                         sp.address = clientAddr
                         sp.port = cPort
-                        us.send(sp)
+                        try { us.send(sp) } catch (_: Exception) { continue }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -890,7 +901,7 @@ class Socks5Server(private val port: Int, private val bindHost: String? = null) 
                     try {
                         if (i.read() < 0) break
                     } catch (_: SocketTimeoutException) {
-                        if (us.isClosed || upUs.isClosed || System.currentTimeMillis() - lastActive.get() > 30_000) break
+                        if (us.isClosed || upUs.isClosed || System.currentTimeMillis() - lastActive.get() > UDP_IDLE_TIMEOUT_MS) break
                     }
                 }
             } catch (_: Exception) {
