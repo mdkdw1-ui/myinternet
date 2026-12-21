@@ -102,6 +102,90 @@ object ClientNetworkPolicy {
      */
     fun shouldSetUnmetered(mode: String?): Boolean = isRemoteClientMode(mode)
 
+    /**
+     * v1.40: 원격 클라이언트 VPN 의 기반 망(underlying networks) 선언 방식.
+     *
+     *  - WIFI: 서버로 나가는 핫스팟 Wi-Fi(wifiNet)를 기반 망으로 선언(builder.setUnderlyingNetworks(arrayOf(wifiNet))).
+     *    Android 10~15 의 ConnectivityService.applyUnderlyingCapabilities 는 기반 망이 '비어 있으면'
+     *    (emptyArray 또는 null→기본 망 없음) VPN 을 무조건 과금(metered)으로 판정한다. 이때는
+     *    builder.setMetered(false) 를 호출해도 소용없다(기반 망의 NOT_METERED 를 합산하는 구조라서,
+     *    기반 망이 하나도 없으면 metered=true 로 덮어쓴다) → v1.39 가 그래서 플레이스토어 대기중을 못 고쳤다.
+     *    핫스팟 Wi-Fi 를 기반 망으로 선언하면 그 망의 NET_CAPABILITY_NOT_METERED 와 TRANSPORT_WIFI 가
+     *    VPN capabilities 에 합쳐져, 과금 여부를 보는 Play Store·DownloadManager 가 업데이트를 시작한다.
+     *    (VPN 자체의 VALIDATED 는 VpnConfig.requiresInternetValidation=false 인 앱 VPN 에서는
+     *     기반 망과 무관하게 연결 직후 부여된다 — Android 13 VpnConfig/NetworkMonitor 확인)
+     *  - EMPTY: 선언할 핫스팟 Wi-Fi 가 없을 때만 v1.37 처럼 빈 배열(emptyArray)로 상속을 끊는다
+     *    (VPN 자체 검증으로 인터넷 가능 상태 유지, 다만 과금으로 남음).
+     *  - DEFAULT: local(이 폰 보호 VPN) — setUnderlyingNetworks 를 호출하지 않는다(기본 null, 실제 망을 따름).
+     */
+    enum class UnderlyingNetworksMode { DEFAULT, WIFI, EMPTY }
+
+    /** 원격 클라이언트(udp/tcp)에서 핫스팟 Wi-Fi 를 찾았으면 WIFI, 없으면 EMPTY, local 이면 DEFAULT. */
+    fun underlyingNetworksMode(mode: String?, hasWifiUnderlying: Boolean): UnderlyingNetworksMode = when {
+        !isRemoteClientMode(mode) -> UnderlyingNetworksMode.DEFAULT
+        hasWifiUnderlying -> UnderlyingNetworksMode.WIFI
+        else -> UnderlyingNetworksMode.EMPTY
+    }
+
+    /**
+     * v1.40: 원격 클라이언트 VPN 의 NetworkCapabilities 관찰값(순수 데이터).
+     * [BraveVPNService] 가 ConnectivityManager 에서 읽어 채운다.
+     */
+    data class VpnCapabilitySnapshot(
+        val hasVpn: Boolean = false,
+        val hasInternet: Boolean = false,
+        val validated: Boolean = false,
+        val notMetered: Boolean = false,
+        val wifiTransport: Boolean = false
+    )
+
+    /** v1.40: Wi-Fi 기반 망 선언을 빈 배열로 되돌릴지 판단한 결과. */
+    enum class CapabilityFallback { NONE, EMPTY_UNDERLYING }
+
+    /** v1.40: 핫스팟 Wi-Fi 기반 망을 선언한 뒤 capabilities 를 확인하기 전 유예 시간(ms). */
+    const val CAPABILITY_GUARD_GRACE_MS = 5_000L
+
+    /** v1.40: 인터넷 불가 관찰이 이만큼 연속되어야 빈 배열로 폴백한다(일시적 미보고 오탐 방지). */
+    const val CAPABILITY_GUARD_BAD_TICKS_TO_FALLBACK = 2
+
+    /** v1.40: 터널 시작 후 capabilities 확인 유예 시간이 지났는가. */
+    fun shouldEvaluateCapabilityGuard(elapsedMs: Long, tunnelStartedAtMs: Long): Boolean =
+        tunnelStartedAtMs > 0L && elapsedMs - tunnelStartedAtMs >= CAPABILITY_GUARD_GRACE_MS
+
+    /** v1.40: VPN capabilities 가 '인터넷 가능' 상태인가(INTERNET + VALIDATED). */
+    fun isVpnInternetHealthy(caps: VpnCapabilitySnapshot?): Boolean =
+        caps != null && caps.hasVpn && caps.hasInternet && caps.validated
+
+    /** v1.40: Play Store·DownloadManager 가 업데이트를 시작할 수 있는 VPN 상태인가(인터넷 가능 + 비과금). */
+    fun isPlayStoreReady(caps: VpnCapabilitySnapshot?): Boolean =
+        isVpnInternetHealthy(caps) && caps!!.notMetered
+
+    /**
+     * v1.40: Wi-Fi 기반 망 선언 후 VPN 이 INTERNET/VALIDATED 를 잃었으면 빈 배열로 폴백한다.
+     * (크롬·일반 앱 인터넷을 절대 깨뜨리지 않기 위한 런타임 안전장치. v1.37~v1.39 동작으로 복귀)
+     *
+     * @param currentMode 지금 선언된 기반 망 방식
+     * @param caps 방금 관찰한 VPN capabilities (없으면 null)
+     * @param consecutiveBadChecks 연속으로 '인터넷 불가'가 관찰된 횟수(이번 판정 포함)
+     */
+    fun capabilityFallback(
+        currentMode: UnderlyingNetworksMode,
+        caps: VpnCapabilitySnapshot?,
+        consecutiveBadChecks: Int
+    ): CapabilityFallback {
+        if (currentMode != UnderlyingNetworksMode.WIFI) return CapabilityFallback.NONE
+        if (caps == null || !caps.hasVpn) return CapabilityFallback.NONE
+        if (isVpnInternetHealthy(caps)) return CapabilityFallback.NONE
+        if (consecutiveBadChecks < CAPABILITY_GUARD_BAD_TICKS_TO_FALLBACK) return CapabilityFallback.NONE
+        return CapabilityFallback.EMPTY_UNDERLYING
+    }
+
+    /** v1.40: 진단 로그용 capabilities 요약. */
+    fun capabilitySummary(caps: VpnCapabilitySnapshot?): String {
+        if (caps == null || !caps.hasVpn) return "vpn=없음"
+        return "vpn=있음 internet=${caps.hasInternet} validated=${caps.validated} notMetered=${caps.notMetered} wifi=${caps.wifiTransport}"
+    }
+
     /** v1.38: local(이 폰 보호 VPN)이 쓰는 기존 mapdns 가상 DNS 주소. */
     const val LOCAL_MAP_DNS_IP = "198.18.0.2"
 

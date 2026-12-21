@@ -128,23 +128,27 @@ class V133VpnInternetAndCoreDiagTest {
     ).firstOrNull { it.isFile }
 
     @Test
-    fun vpnServiceDoesNotSetUnderlyingNetworksToWifiButStillBindsProcessToWifi() {
+    fun vpnServiceDeclaresUnderlyingByPolicyAndStillBindsProcessToWifi() {
+        // v1.40: 기반 망 선언은 순수 정책(ClientNetworkPolicy.underlyingNetworksMode)으로 결정한다.
+        //   - 핫스팟 Wi-Fi 를 찾았으면 그 Wi-Fi 를 기반 망으로 선언(arrayOf(wifiNet)) → NOT_METERED·Wi-Fi 전송 상속
+        //   - 못 찾았으면 v1.37 처럼 emptyArray 로 독립 선언(폴백)
+        //   - local 은 호출하지 않는다(DEFAULT)
+        // 그와 별개로 프로세스 소켓은 계속 bindProcessToNetwork(wifiNet) 으로 핫스팟 Wi-Fi 에 고정한다.
         val f = source("BraveVPNService.kt")
         assertNotNull("BraveVPNService.kt 를 찾을 수 없습니다", f)
         val src = f!!.readText()
-        // 주석에 남은 설명은 제외한다.
         val codeLines = src.lines().filterNot { it.trimStart().startsWith("//") }
-        // v1.33: 핫스팟 Wi-Fi 를 기반 망으로 지정하면 VPN 이 오프라인으로 판정된다.
-        assertFalse(
-            "setUnderlyingNetworks(arrayOf(wifiNet)) 호출이 남아 있으면 핫스팟 Wi-Fi(인터넷 없음)에서 VPN 이 오프라인으로 판정된다",
-            codeLines.any { it.contains("setUnderlyingNetworks(arrayOf") || it.contains("setUnderlyingNetworks(listOf") }
-        )
-        // v1.37: 허용되는 호출은 원격 클라이언트 모드의 기반 망 독립 선언(emptyArray)뿐이다.
-        val calls = codeLines.filter { it.contains("setUnderlyingNetworks") }
-        assertTrue("원격 클라이언트는 setUnderlyingNetworks(emptyArray()) 로 기반 망 상속을 끊어야 한다", calls.any { it.contains("setUnderlyingNetworks(emptyArray())") })
         assertTrue(
-            "setUnderlyingNetworks 호출은 emptyArray() 선언 하나뿐이어야 한다: $calls",
-            calls.all { it.contains("setUnderlyingNetworks(emptyArray())") }
+            "기반 망 선언은 ClientNetworkPolicy.underlyingNetworksMode(mode, wifiNet != null) 정책으로 정해야 한다",
+            codeLines.any { it.contains("ClientNetworkPolicy.underlyingNetworksMode(mode, wifiNet != null)") }
+        )
+        assertTrue(
+            "v1.40: 핫스팟 Wi-Fi 를 기반 망으로 선언하는 builder.setUnderlyingNetworks(arrayOf(...)) 가 있어야 한다",
+            codeLines.any { it.contains("builder.setUnderlyingNetworks(arrayOf(") }
+        )
+        assertTrue(
+            "v1.37 회귀: Wi-Fi 를 못 찾았을 때의 기반 망 독립(emptyArray) 선언이 남아 있어야 한다",
+            codeLines.any { it.contains("builder.setUnderlyingNetworks(emptyArray())") }
         )
         assertTrue("bindProcessToNetwork(wifiNet) 로 프로세스 소켓을 Wi-Fi 에 고정해야 한다", src.contains("bindProcessToNetwork(wifiNet)"))
     }

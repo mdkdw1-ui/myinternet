@@ -68,6 +68,16 @@ class BraveVPNService : VpnService() {
     private var activeHost = "127.0.0.1"
     /** v1.32: 원격 클라이언트 모드에서 프로세스 기본 망으로 고정한 Wi-Fi 네트워크. */
     @Volatile private var boundWifiNetwork: Network? = null
+    /** v1.40: 이번 터널에서 선언한 기반 망 방식(진단·폴백 판단용). */
+    @Volatile private var underlyingMode: ClientNetworkPolicy.UnderlyingNetworksMode =
+        ClientNetworkPolicy.UnderlyingNetworksMode.DEFAULT
+    /** v1.40: Wi-Fi 기반 망 선언 뒤 VPN 이 인터넷 불가로 관찰돼 빈 배열로 폴백했는지. */
+    @Volatile private var underlyingFallbackApplied = false
+    /** v1.40: capabilities 확인 연속 '인터넷 불가' 횟수/stats 스레드에서만 접근. */
+    private var capabilityBadChecks = 0
+    /** v1.40: 정상 capabilities / 미과금 아님 진단 로그를 한 번만 남기기 위한 플래그. */
+    @Volatile private var capabilityHealthyLogged = false
+    @Volatile private var capabilityMeteredWarnLogged = false
     private val PREFS_NAME = "vpn_prefs"
     private val KEY_HOST = "last_host"
     private val KEY_MODE = "last_mode"
@@ -353,33 +363,60 @@ class BraveVPNService : VpnService() {
             for (dns in dnsServers) {
                 builder.addDnsServer(dns)
             }
-            // v1.33: builder.setUnderlyingNetworks(arrayOf(wifiNet)) 을 호출하지 않는다.
-            //   핫스팟 Wi-Fi 는 NET_CAPABILITY_INTERNET/VALIDATED 가 없어서, 이를 VPN 의 기반 망으로
-            //   알리면 Android 가 이 VPN 자체를 "인터넷 불가"로 판정한다 → 크롬 등 일반 앱이
-            //   VPN 으로 트래픽을 보내지 않거나 오프라인으로 처리해 인터넷이 안 된다.
+            // v1.33 이 “핫스팟 Wi-Fi 를 기반 망으로 알리면 VPN 이 인터넷 불가로 판정된다”며 뺐던
+            //   setUnderlyingNetworks(arrayOf(wifiNet)) 을 v1.40 에서 다시 넣는다(아래 참고).
+            //   v1.33~v1.36 의 인터넷 차단은 기반 망 선언 때문이 아니라 그때 아직 고치지 못한
+            //   DNS(mapdns)·QUIC/로컬 릴레이 문제 때문이었다(v1.38 DNS-over-TCP 후 정상화).
             //
-            // v1.37: 원격 클라이언트(udp/tcp)는 기반 망을 빈 배열(emptyArray)로 '독립' 선언한다.
-            //   v1.33 처럼 기본값(null)으로 두면 Android 가 유일한 물리 망인 핫스팟 Wi-Fi
-            //   (AndroidShare_xxxx, NOT_VALIDATED)를 VPN 의 기반 망으로 상속해, 모바일 데이터가 없는
-            //   클라이언트 폰에서는 VPN 전체가 '인터넷 불가'로 판정된다. emptyArray 로 상속을 끊으면
-            //   ConnectivityService 가 VPN 터널 자체로 인터넷 검증(generate_204)을 수행해 VALIDATED 로 인정한다.
-            //   이 앱은 addDisallowedApplication(packageName) 로 VPN 예외이고, 아래 bindProcessToNetwork(wifiNet)
-            //   으로 hev 네이티브 소켓·LatencyProbe 만 핫스팟 Wi-Fi 로 고정하므로 서버 통신에는 영향이 없다.
-            //   local(이 폰 보호 VPN)은 기존처럼 호출하지 않아(기본 null) 일반 Wi-Fi/셀룰러를 그대로 따른다.
-            if (ClientNetworkPolicy.shouldSetEmptyUnderlyingNetworks(mode)) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                    builder.setUnderlyingNetworks(emptyArray())
-                    AppLog.i(
-                        "vpn",
-                        "원격 클라이언트: 모바일 데이터 없는 기기 대응 — 기반 망 독립(emptyArray)으로 설정해 자체 인터넷 검증 허용"
-                    )
+            // v1.40: 원격 클라이언트(udp/tcp)의 기반 망 선언은 두 단계다.
+            //   (1) 핫스팟 Wi-Fi(wifiNet)를 찾았으면 그 Wi-Fi 를 기반 망으로 선언(arrayOf(wifiNet)).
+            //       Android 10~15 ConnectivityService.applyUnderlyingCapabilities 는 기반 망이 '있어야'
+            //       그 망의 NET_CAPABILITY_NOT_METERED·TRANSPORT_WIFI 를 VPN capabilities 에 합쳐 준다.
+            //       Play Store·DownloadManager 는 이 NOT_METERED(와 Wi-Fi 전송)를 보고 업데이트를 시작한다.
+            //   (2) 빈 배열(emptyArray)만 선언하면 Android 가 "기반 망 없음 → 과금(metered)" 기본값을
+            //       적용해 builder.setMetered(false) 가 무시된다(v1.39 가 그래서 효과가 없었다 —
+            //       Play Store 는 여전히 '대기 중...').
+            //   앱 VPN 은 requiresInternetValidation=false 라 VPN 의 VALIDATED/INTERNET 은 기반 망과
+            //   무관하게 연결 직후 부여된다. 그래도 만약을 대비해 stats 스레드가 VPN capabilities 를
+            //   확인해 INTERNET/VALIDATED 를 잃으면 빈 배열로 자동 폴백한다(checkUnderlyingCapabilityGuard).
+            //   핫스팟 Wi-Fi 를 못 찾았을 때만 v1.37 처럼 emptyArray 로 상속을 끊는다.
+            //   local(이 폰 보호 VPN)은 기존처럼 호출하지 않는다(기본 null → 실제 Wi-Fi/셀룰러를 따름).
+            val underlyingPolicy = ClientNetworkPolicy.underlyingNetworksMode(mode, wifiNet != null)
+            underlyingMode = underlyingPolicy
+            underlyingFallbackApplied = false
+            capabilityBadChecks = 0
+            capabilityHealthyLogged = false
+            capabilityMeteredWarnLogged = false
+            if (underlyingPolicy != ClientNetworkPolicy.UnderlyingNetworksMode.DEFAULT &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1
+            ) {
+                when (underlyingPolicy) {
+                    ClientNetworkPolicy.UnderlyingNetworksMode.WIFI -> {
+                        val wn = wifiNet
+                        if (wn != null) {
+                            builder.setUnderlyingNetworks(arrayOf(wn))
+                            AppLog.i(
+                                "vpn",
+                                "원격 클라이언트: 기반 망을 핫스팟 Wi-Fi 로 선언(arrayOf(wifiNet)) — NOT_METERED·Wi-Fi 전송 상속으로 Play Store 업데이트 허용"
+                            )
+                        } else {
+                            builder.setUnderlyingNetworks(emptyArray())
+                        }
+                    }
+                    ClientNetworkPolicy.UnderlyingNetworksMode.EMPTY -> {
+                        builder.setUnderlyingNetworks(emptyArray())
+                        AppLog.i(
+                            "vpn",
+                            "원격 클라이언트: 모바일 데이터 없는 기기 대응 — 기반 망 독립(emptyArray)으로 설정해 자체 인터넷 검증 허용"
+                        )
+                    }
+                    else -> {}
                 }
             }
-            // v1.39: 원격 클라이언트(udp/tcp) VPN 을 비과금(unmetered) 망으로 선언한다.
-            //   v1.37 에서 기반 망을 빈 배열로 끊으면 Android 는 VPN 의 기반 망이 없어 메터드(metered)
-            //   기본값으로 두고, Play Store·DownloadManager 는 "Wi-Fi 에서만 다운로드" 정책 때문에
-            //   업데이트를 '대기 중...'으로 멈춰 둔다. API 29+ builder.setMetered(false) 로
-            //   NET_CAPABILITY_NOT_METERED 를 부여하면 Play Store 가 VPN 위에서도 다운로드한다.
+            // v1.39: 원격 클라이언트(udp/tcp) VPN 을 비과금(unmetered) 망으로 선언한다(v1.40 에서도 유지).
+            //   targetSdk Q+ VpnConfig.isMetered 기본값이 true 라 setMetered(false) 를 호출해야
+            //   agentCapabilities 에 NOT_METERED 가 들어가고, 그 위에 기반 Wi-Fi 의 NOT_METERED 가
+            //   합산돼 VPN 이 비과금이 된다(둘 다 있어야 함).
             //   local(이 폰 보호 VPN)은 호출하지 않아 실제 기반 망(Wi-Fi/셀룰러)의 과금 상태를 따른다.
             if (ClientNetworkPolicy.shouldSetUnmetered(mode)) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -851,6 +888,8 @@ class BraveVPNService : VpnService() {
                     Thread.sleep(3000)
                     if (!running) break
                     statsTick++
+                    // v1.40: Wi-Fi 기반 망 선언 후 VPN 이 INTERNET/VALIDATED 를 잃으면 빈 배열로 폴백한다.
+                    try { checkUnderlyingCapabilityGuard() } catch (_: Throwable) {}
                     // 3초 주기인데 더 크게 벌어졌다면 프로세스가 절전으로 멈췄다가 깨어난 것이다.
                     // 그동안 서버 쪽 소켓이 죽었을 수 있으므로 새 소켓으로 다시 붙인다.
                     val frozenMs = SystemClock.elapsedRealtime() - sleptAt
@@ -952,6 +991,83 @@ class BraveVPNService : VpnService() {
         }
     }
 
+    /**
+     * v1.40: VPN capabilities 관찰(ConnectivityManager).
+     * 이 앱은 VPN 예외(addDisallowedApplication(packageName))라 프로세스 기본 망에는 VPN 이 없지만,
+     * allNetworks 를 돌면 TRANSPORT_VPN 인 네트워크(우리 VPN)가 보인다.
+     */
+    private fun observeVpnCapabilities(): ClientNetworkPolicy.VpnCapabilitySnapshot? {
+        return try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                return ClientNetworkPolicy.VpnCapabilitySnapshot(
+                    hasVpn = true,
+                    hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    notMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                    wifiTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                )
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * v1.40: Wi-Fi 기반 망을 선언한 VPN 이 실제로 인터넷 가능(INTERNET+VALIDATED) 상태인지 확인한다.
+     *  - 정상이면 한 번 로그를 남기고, NOT_METERED 가 없으면(핫스팟 Wi-Fi 자체가 과금으로 표시 등) 진단 로그만 남긴다.
+     *  - INTERNET 또는 VALIDATED 가 연속 2회(유예 5초 후) 관찰되지 않으면 setUnderlyingNetworks(emptyArray()) 로 폴백해
+     *    v1.37~v1.39 방식(터널 독립)으로 되돌려 크롬·일반 앱 인터넷을 보호한다.
+     */
+    private fun checkUnderlyingCapabilityGuard() {
+        if (!running) return
+        if (underlyingMode != ClientNetworkPolicy.UnderlyingNetworksMode.WIFI) return
+        if (underlyingFallbackApplied) return
+        if (!ClientNetworkPolicy.shouldEvaluateCapabilityGuard(SystemClock.elapsedRealtime(), connectedAtElapsed)) return
+        val snap = observeVpnCapabilities() ?: return
+        if (!snap.hasVpn) return
+        if (ClientNetworkPolicy.isVpnInternetHealthy(snap)) {
+            capabilityBadChecks = 0
+            if (!capabilityHealthyLogged) {
+                capabilityHealthyLogged = true
+                AppLog.i(
+                    "vpn",
+                    "VPN capabilities 정상(${ClientNetworkPolicy.capabilitySummary(snap)}) — " +
+                        if (ClientNetworkPolicy.isPlayStoreReady(snap)) "비과금·인터넷 가능: Play Store 업데이트 가능 상태"
+                        else "인터넷 가능(진단: NOT_METERED 없음 — 기반 Wi-Fi 가 과금으로 표시될 수 있음)"
+                )
+            }
+            if (!snap.notMetered && !capabilityMeteredWarnLogged) {
+                capabilityMeteredWarnLogged = true
+                AppLog.i(
+                    "vpn",
+                    "진단: VPN 에 NET_CAPABILITY_NOT_METERED 가 없습니다(${ClientNetworkPolicy.capabilitySummary(snap)}) — " +
+                        "Play Store 가 Wi-Fi(비과금) 연결을 기다릴 수 있습니다"
+                )
+            }
+            return
+        }
+        capabilityBadChecks++
+        val decision = ClientNetworkPolicy.capabilityFallback(underlyingMode, snap, capabilityBadChecks)
+        if (decision == ClientNetworkPolicy.CapabilityFallback.EMPTY_UNDERLYING) {
+            try {
+                val ok = setUnderlyingNetworks(emptyArray())
+                underlyingFallbackApplied = true
+                underlyingMode = ClientNetworkPolicy.UnderlyingNetworksMode.EMPTY
+                AppLog.e(
+                    "vpn",
+                    "기반 망 Wi-Fi 선언 후 VPN 이 인터넷 가능으로 확인되지 않아(${ClientNetworkPolicy.capabilitySummary(snap)}) " +
+                        "빈 배열로 폴백합니다(ok=$ok) — 크롬·일반 인터넷 보호"
+                )
+            } catch (t: Throwable) {
+                AppLog.e("vpn", "기반 망 빈 배열 폴백 실패", t)
+            }
+        }
+    }
+
     /** 헬스 프로브가 거쳐 갈 SOCKS5 주소: 지금 실제 경로. */
     private fun healthProbeTarget(host: String, mode: String): Pair<String, Int> {
         // v1.36: 로컬·원격 모두 실제 경로인 로컬 릴레이(127.0.0.1)를 거쳐 프로브한다.
@@ -993,6 +1109,11 @@ class BraveVPNService : VpnService() {
                 ?.bindProcessToNetwork(null)
         } catch (_: Throwable) {}
         boundWifiNetwork = null
+        underlyingMode = ClientNetworkPolicy.UnderlyingNetworksMode.DEFAULT
+        underlyingFallbackApplied = false
+        capabilityBadChecks = 0
+        capabilityHealthyLogged = false
+        capabilityMeteredWarnLogged = false
         statsThread?.interrupt()
         statsThread = null
         running = false

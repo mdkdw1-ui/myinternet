@@ -132,21 +132,31 @@ class V139UnmeteredVpnTest {
     }
 
     @Test
-    fun v137EmptyUnderlyingNetworksDeclarationRemains() {
+    fun v140UnderlyingDeclarationAndSetMeteredFalseBothPresentInOrder() {
+        // v1.40: setMetered(false) 만으로는 부족하다 — 기반 망이 비어 있으면 안드로이드가 metered=true 로 덮어쓴다.
+        //   핫스팟 Wi-Fi 기반 망 선언(arrayOf) + 비과금 선언(setMetered(false))이 둘 다 있고, 기반 망 선언이 먼저다.
         val src = source("BraveVPNService.kt")!!.readText()
         val codeLines = src.lines().filterNot { it.trimStart().startsWith("//") }
         assertTrue(
-            "v1.37 기반 망 독립(emptyArray) 선언이 유지되어야 한다",
+            "v1.40: 핫스팟 Wi-Fi 기반 망 선언(builder.setUnderlyingNetworks(arrayOf(...)))이 있어야 한다",
+            codeLines.any { it.contains("builder.setUnderlyingNetworks(arrayOf(") }
+        )
+        assertTrue(
+            "v1.37 회귀: Wi-Fi 를 못 찾았을 때의 기반 망 독립(emptyArray) 선언이 유지되어야 한다",
             codeLines.any { it.contains("builder.setUnderlyingNetworks(emptyArray())") }
         )
-        val emptyIdx = codeLines.indexOfFirst { it.contains("builder.setUnderlyingNetworks(emptyArray())") }
+        val underlyingIdx = codeLines.indexOfFirst { it.contains("builder.setUnderlyingNetworks(") }
         val meteredIdx = codeLines.indexOfFirst { it.contains("builder.setMetered(false)") }
         assertTrue(
-            "기반 망 독립 선언($emptyIdx) 뒤에 비과금 선언($meteredIdx)이 이어져야 한다",
-            emptyIdx >= 0 && meteredIdx > emptyIdx
+            "기반 망 선언($underlyingIdx) 뒤에 비과금 선언($meteredIdx)이 이어져야 한다",
+            underlyingIdx >= 0 && meteredIdx > underlyingIdx
         )
-        val calls = codeLines.filter { it.contains("setUnderlyingNetworks") }
-        assertEquals("setUnderlyingNetworks 호출은 emptyArray() 하나뿐이어야 한다: $calls", 1, calls.size)
+        // 기반 망 선언은 Builder(빌드 전)에서만 한다 — establish 후 setUnderlyingNetworks 는 폴백(빈 배열) 전용.
+        val postEstablishCalls = codeLines.filter { it.contains("setUnderlyingNetworks(") && !it.contains("builder.setUnderlyingNetworks(") }
+        assertTrue(
+            "빌드 후 setUnderlyingNetworks 호출은 빈 배열 폴백(emptyArray)뿐이어야 한다: $postEstablishCalls",
+            postEstablishCalls.isNotEmpty() && postEstablishCalls.all { it.contains("setUnderlyingNetworks(emptyArray())") }
+        )
     }
 
     @Test
@@ -168,11 +178,11 @@ class V139UnmeteredVpnTest {
             .firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 22"))
-        assertTrue(src.contains("versionName = \"1.39\""))
+        assertTrue(src.contains("versionCode = 23"))
+        assertTrue(src.contains("versionName = \"1.40\""))
         val main = source("MainActivity.kt")!!.readText()
         assertFalse("옛 1.38 fallback 이 남아 있으면 안 된다", main.contains("?: \"1.38\""))
-        assertTrue(main.contains("?: \"1.39\""))
-        assertTrue(main.contains("\"1.39\""))
+        assertTrue(main.contains("?: \"1.40\""))
+        assertTrue(main.contains("\"1.40\""))
     }
 }

@@ -202,14 +202,14 @@ class V135ServerClientGuardTest {
         val g = buildGradle()
         assertNotNull("build.gradle.kts 를 찾을 수 없습니다", g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 22"))
-        assertTrue(src.contains("versionName = \"1.39\""))
+        assertTrue(src.contains("versionCode = 23"))
+        assertTrue(src.contains("versionName = \"1.40\""))
         val main = source("MainActivity.kt")!!.readText()
         assertFalse(main.contains("?: \"1.35\""))
         assertFalse(main.contains("?: \"1.36\""))
         assertFalse(main.contains("?: \"1.37\""))
-        assertTrue(main.contains("?: \"1.39\""))
-        assertTrue(main.contains("\"1.39\""))
+        assertTrue(main.contains("?: \"1.40\""))
+        assertTrue(main.contains("\"1.40\""))
     }
 
     @Test

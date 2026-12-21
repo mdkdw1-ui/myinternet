@@ -59,34 +59,38 @@ class V137NoCellularUnderlyingNetworkTest {
     // ── 2. BraveVPNService 적용 회귀 검사 ─────────────────────────────────
 
     @Test
-    fun vpnServiceAppliesEmptyUnderlyingNetworksOnlyUnderRemotePolicyGuard() {
+    fun vpnServiceAppliesUnderlyingNetworksUnderRemotePolicyGuard() {
         val f = source("BraveVPNService.kt")
         assertNotNull("BraveVPNService.kt 를 찾을 수 없습니다", f)
         val src = f!!.readText()
         val codeLines = src.lines().filterNot { it.trimStart().startsWith("//") }
 
         assertTrue(
-            "원격 클라이언트 모드 판단은 ClientNetworkPolicy.shouldSetEmptyUnderlyingNetworks(mode) 를 써야 한다",
-            codeLines.any { it.contains("ClientNetworkPolicy.shouldSetEmptyUnderlyingNetworks(mode)") }
+            "원격 클라이언트 모드의 기반 망 선언은 ClientNetworkPolicy.underlyingNetworksMode(mode, wifiNet != null) 로 정해야 한다 (v1.40)",
+            codeLines.any { it.contains("ClientNetworkPolicy.underlyingNetworksMode(mode, wifiNet != null)") }
         )
         assertTrue(
-            "SDK 가드(LOLLIPOP_MR1 이상) 안에서 builder.setUnderlyingNetworks(emptyArray()) 를 호출해야 한다",
-            codeLines.any { it.contains("builder.setUnderlyingNetworks(emptyArray())") }
+            "SDK 가드(LOLLIPOP_MR1 이상) 안에서 builder.setUnderlyingNetworks(...) 를 호출해야 한다",
+            codeLines.any { it.contains("builder.setUnderlyingNetworks(emptyArray())") } &&
+                codeLines.any { it.contains("builder.setUnderlyingNetworks(arrayOf(") }
         )
         assertTrue(
             "Build.VERSION_CODES.LOLLIPOP_MR1 가드가 있어야 한다",
             codeLines.any { it.contains("Build.VERSION_CODES.LOLLIPOP_MR1") }
         )
 
-        // 호출은 가드 블록 안에 있어야 한다: shouldSetEmptyUnderlyingNetworks(mode) 줄 뒤에 나온다.
-        val guardIdx = codeLines.indexOfFirst { it.contains("ClientNetworkPolicy.shouldSetEmptyUnderlyingNetworks(mode)") }
-        val callIdx = codeLines.indexOfFirst { it.contains("builder.setUnderlyingNetworks(emptyArray())") }
-        assertTrue("가드 줄($guardIdx)이 호출 줄($callIdx)보다 앞서야 한다", guardIdx >= 0 && callIdx > guardIdx)
+        // 정책 계산 줄이 builder 호출들보다 앞서야 한다.
+        val guardIdx = codeLines.indexOfFirst { it.contains("ClientNetworkPolicy.underlyingNetworksMode(mode, wifiNet != null)") }
+        val wifiCallIdx = codeLines.indexOfFirst { it.contains("builder.setUnderlyingNetworks(arrayOf(") }
+        val emptyCallIdx = codeLines.indexOfFirst { it.contains("builder.setUnderlyingNetworks(emptyArray())") }
+        assertTrue("guardIdx=$guardIdx wifiCallIdx=$wifiCallIdx", guardIdx >= 0 && wifiCallIdx > guardIdx)
+        assertTrue("guardIdx=$guardIdx emptyCallIdx=$emptyCallIdx", guardIdx >= 0 && emptyCallIdx > guardIdx)
 
-        // setUnderlyingNetworks 호출은 emptyArray() 하나뿐이어야 한다(다른 곳에서 덮어쓰지 않는다).
-        val calls = codeLines.filter { it.contains("setUnderlyingNetworks") }
-        assertEquals("setUnderlyingNetworks 호출은 하나여야 한다: $calls", 1, calls.size)
-        assertTrue(calls[0].contains("setUnderlyingNetworks(emptyArray())"))
+        // local(DEFAULT) 모드는 builder.setUnderlyingNetworks 를 호출하지 않는다 — switch 문에 DEFAULT 분기가 없거나 else 로 비어 있어야 한다.
+        assertFalse(
+            "local(DEFAULT) 분기에서 setUnderlyingNetworks 를 호출하면 안 된다",
+            codeLines.any { it.contains("UnderlyingNetworksMode.DEFAULT ->") && it.contains("setUnderlyingNetworks") }
+        )
     }
 
     @Test
@@ -98,12 +102,14 @@ class V137NoCellularUnderlyingNetworkTest {
     }
 
     @Test
-    fun vpnServiceDoesNotPassWifiAsUnderlyingNetwork() {
+    fun v140PassesHotspotWifiAsUnderlyingNetworkForUnmeteredPlayStore() {
+        // v1.40: Android 12~15 는 기반 망이 비어 있으면(emptyArray) VPN 을 무조건 metered 로 판정하므로
+        //   핫스팟 Wi-Fi 를 기반 망으로 선언해야 NOT_METERED·TRANSPORT_WIFI 가 VPN 에 붙는다.
         val src = source("BraveVPNService.kt")!!.readText()
         val codeLines = src.lines().filterNot { it.trimStart().startsWith("//") }
-        assertFalse(
-            "setUnderlyingNetworks(arrayOf(wifiNet)) 이 남아 있으면 안 된다",
-            codeLines.any { it.contains("setUnderlyingNetworks(arrayOf") || it.contains("setUnderlyingNetworks(listOf") }
+        assertTrue(
+            "v1.40: builder.setUnderlyingNetworks(arrayOf(wn)) 로 핫스팟 Wi-Fi 를 기반 망으로 선언해야 한다",
+            codeLines.any { it.contains("builder.setUnderlyingNetworks(arrayOf(") }
         )
         // 원격 클라이언트에서도 이 앱은 VPN 예외이고 프로세스 소켓은 핫스팟 Wi-Fi 에 고정된다.
         assertTrue(src.contains("bindProcessToNetwork(wifiNet)"))
@@ -115,10 +121,10 @@ class V137NoCellularUnderlyingNetworkTest {
             .firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 22"))
-        assertTrue(src.contains("versionName = \"1.39\""))
+        assertTrue(src.contains("versionCode = 23"))
+        assertTrue(src.contains("versionName = \"1.40\""))
         val main = source("MainActivity.kt")!!.readText()
-        assertTrue(main.contains("?: \"1.39\""))
-        assertTrue(main.contains("\"1.39\""))
+        assertTrue(main.contains("?: \"1.40\""))
+        assertTrue(main.contains("\"1.40\""))
     }
 }
