@@ -12,8 +12,8 @@ android {
         applicationId = "com.myinternet.share"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "1.40"
+        versionCode = 24
+        versionName = "1.41"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -78,6 +78,9 @@ dependencies {
     // v1.24: ics-openvpn 0.7.55 library repack(AAR, OpenVPN 2.7 + OpenSSL 3.4.1, arm64-v8a/armeabi-v7a 포함)
     //       app/libs/ 폴더의 fileTree 로 자동 포함된다. (de.blinkt.openvpn AAR)
     implementation("androidx.annotation:annotation:1.9.1")
+    // v1.41: Activity UI 상태 폴링·비동기 작업을 생명주기에 맞춰 정리 (lifecycleScope + repeatOnLifecycle + Dispatchers.IO)
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.0")
 
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
 
@@ -85,6 +88,8 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // 단위 테스트(JVM)에서 안드로이드 스텁 대신 실제 org.json 구현을 쓰기 위한 의존성
     testImplementation("org.json:json:20240303")
+    // v1.41: 생명주기·취소 안전성 테스트용 가상 시간 코루틴 디스패처
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 }
 
 // CI(GitHub Actions)는 `gradle assembleRelease` 만 호출한다.

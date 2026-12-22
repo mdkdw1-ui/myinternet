@@ -13,10 +13,14 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.thread
 
-class FirewallActivity : Activity() {
+class FirewallActivity : LifecycleActivity() {
 
     private data class AppEntry(
         val packageName: String,
@@ -392,32 +396,35 @@ class FirewallActivity : Activity() {
     }
 
     private fun loadInstalledApps() {
-        thread(isDaemon = true) {
-            val pm = packageManager
-            val apps = try {
-                pm.getInstalledApplications(PackageManager.GET_META_DATA)
-            } catch (_: Throwable) {
-                emptyList()
-            }
-            val list = apps
-                .filter { it.packageName != packageName }
-                .map { info ->
-                    val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
-                        (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
-                    val label = try {
-                        pm.getApplicationLabel(info).toString()
-                    } catch (_: Throwable) {
-                        info.packageName
+        lifecycleScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                val pm = packageManager
+                val apps = try {
+                    pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                apps
+                    .filter { it.packageName != packageName }
+                    .map { info ->
+                        val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                            (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                        val label = try {
+                            pm.getApplicationLabel(info).toString()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            info.packageName
+                        }
+                        AppEntry(info.packageName, label, isSys)
                     }
-                    AppEntry(info.packageName, label, isSys)
-                }
-                .sortedWith(compareBy<AppEntry> { it.isSystem }.thenBy { it.label.lowercase() })
-
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    allApps = list
-                    applyFilter()
-                }
+                    .sortedWith(compareBy<AppEntry> { it.isSystem }.thenBy { it.label.lowercase() })
+            }
+            if (!isFinishing && !isDestroyed) {
+                allApps = list
+                applyFilter()
             }
         }
     }
@@ -555,18 +562,20 @@ class FirewallActivity : Activity() {
             } else {
                 holder.icon.setImageResource(android.R.drawable.sym_def_app_icon)
                 holder.icon.tag = item.packageName
-                thread(isDaemon = true) {
+                lifecycleScope.launch {
                     val dr = try {
-                        packageManager.getApplicationIcon(item.packageName)
+                        withContext(Dispatchers.IO) {
+                            packageManager.getApplicationIcon(item.packageName)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Throwable) {
                         null
                     }
                     if (dr != null) {
                         iconCache[item.packageName] = dr
-                        runOnUiThread {
-                            if (holder.icon.tag == item.packageName && !isFinishing && !isDestroyed) {
-                                holder.icon.setImageDrawable(dr)
-                            }
+                        if (holder.icon.tag == item.packageName && !isFinishing && !isDestroyed) {
+                            holder.icon.setImageDrawable(dr)
                         }
                     }
                 }

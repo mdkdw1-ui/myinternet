@@ -11,6 +11,11 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * v1.31: 앱별 분할 터널링 설정 화면.
@@ -20,7 +25,7 @@ import android.widget.*
  *  - 2dust/v2rayNG 의 PerAppProxy 화면처럼 선택 변경 즉시 저장하고,
  *    화면을 닫으면 MainActivity 가 VPN 을 다시 적용한다.
  */
-class SplitTunnelActivity : Activity() {
+class SplitTunnelActivity : LifecycleActivity() {
 
     private enum class FilterTab(val label: String) { ALL("전체"), USER("사용자"), SELECTED("선택"), FINANCE("금융") }
 
@@ -351,27 +356,30 @@ class SplitTunnelActivity : Activity() {
     }
 
     private fun loadApps() {
-        Thread {
-            val apps = SplitTunnelManager.installedApps(this)
-            val finance = FinanceAppCatalog.financePackages(apps)
-            val users = HashSet<String>()
-            try {
-                for (ai in packageManager.getInstalledApplications(0)) {
-                    if ((ai.flags and ApplicationInfo.FLAG_SYSTEM) == 0) users.add(ai.packageName)
+        lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val apps = SplitTunnelManager.installedApps(this@SplitTunnelActivity)
+                val finance = FinanceAppCatalog.financePackages(apps)
+                val users = HashSet<String>()
+                try {
+                    for (ai in packageManager.getInstalledApplications(0)) {
+                        if ((ai.flags and ApplicationInfo.FLAG_SYSTEM) == 0) users.add(ai.packageName)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {
+                Triple(apps, finance, users)
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                allApps = apps
-                financeSet.clear()
-                financeSet.addAll(finance)
-                userAppSet.clear()
-                userAppSet.addAll(users)
-                applyFilter()
-                updateControls()
-            }
-        }.apply { isDaemon = true; name = "split-apps" }.start()
+            if (isFinishing || isDestroyed) return@launch
+            allApps = loaded.first
+            financeSet.clear()
+            financeSet.addAll(loaded.second)
+            userAppSet.clear()
+            userAppSet.addAll(loaded.third)
+            applyFilter()
+            updateControls()
+        }
     }
 
     private fun isUserApp(pkg: String): Boolean {

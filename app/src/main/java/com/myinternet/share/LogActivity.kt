@@ -16,11 +16,16 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 로그 화면. (v1.30 고급화: 어두운 콘솔 패널 + 그라디언트 헤더 + 칩형 버튼)
  */
-class LogActivity : Activity() {
+class LogActivity : LifecycleActivity() {
     private lateinit var tv: TextView
     private lateinit var scroll: ScrollView
     private lateinit var modeBtn: Button
@@ -83,7 +88,7 @@ class LogActivity : Activity() {
         pill("공유", UiKit.SURFACE, UiKit.ACCENT_DARK, bordered = true) { share() }
         pill("지우기", UiTheme.FAIL_BG, UiTheme.FAIL_FG) {
             AppLog.clear(this) {
-                runOnUiThread {
+                lifecycleScope.launch(Dispatchers.Main) {
                     if (!isFinishing && !isDestroyed) load()
                 }
             }
@@ -143,40 +148,41 @@ class LogActivity : Activity() {
         isLoading = true
         tv.text = "불러오는 중..."
         val rawMode = showRawLogcat
-        Thread {
+        lifecycleScope.launch {
             try {
-                val appLog = AppLog.readFile(this, "app.log")
-                val hevLog = AppLog.readFile(this, "hev.log")
-                val xrayLog = AppLog.readFile(this, EmbeddedXrayManager.XRAY_LOG)
-                val crashLog = AppLog.readCrashBuffer()
-                val logcatText = if (rawMode) AppLog.readLogcat() else AppLog.readLogcatFiltered()
-                val errorSummary = AppLog.extractErrorSummary(appLog, hevLog, xrayLog, crashLog, logcatText)
+                val loaded = withContext(Dispatchers.IO) {
+                    val appLog = AppLog.readFile(this@LogActivity, "app.log")
+                    val hevLog = AppLog.readFile(this@LogActivity, "hev.log")
+                    val xrayLog = AppLog.readFile(this@LogActivity, EmbeddedXrayManager.XRAY_LOG)
+                    val crashLog = AppLog.readCrashBuffer()
+                    val logcatText = if (rawMode) AppLog.readLogcat() else AppLog.readLogcatFiltered()
+                    val errorSummary = AppLog.extractErrorSummary(appLog, hevLog, xrayLog, crashLog, logcatText)
 
-                val sb = StringBuilder()
-                sb.append("=== crash 버퍼 ===\n").append(crashLog)
-                sb.append("\n=== xray.log (내장 코어 · 끝 400줄) ===\n")
-                    .append(xrayLog.lineSequence().toList().takeLast(400).joinToString("\n"))
-                sb.append("\n=== hev.log ===\n").append(hevLog.takeLast(30_000))
-                sb.append(if (rawMode) "\n=== logcat (전체 원본) ===\n" else "\n=== logcat (MyInternet · 에러) ===\n").append(logcatText)
-                sb.append("\n=== app.log ===\n").append(appLog.takeLast(80_000))
-                sb.append("\n\n=== 최근 오류 요약 ===\n").append(errorSummary)
-                text = sb.toString().takeLast(200_000)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        tv.text = text
-                        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
-                    }
+                    val sb = StringBuilder()
+                    sb.append("=== crash 버퍼 ===\n").append(crashLog)
+                    sb.append("\n=== xray.log (내장 코어 · 끝 400줄) ===\n")
+                        .append(xrayLog.lineSequence().toList().takeLast(400).joinToString("\n"))
+                    sb.append("\n=== hev.log ===\n").append(hevLog.takeLast(30_000))
+                    sb.append(if (rawMode) "\n=== logcat (전체 원본) ===\n" else "\n=== logcat (MyInternet · 에러) ===\n").append(logcatText)
+                    sb.append("\n=== app.log ===\n").append(appLog.takeLast(80_000))
+                    sb.append("\n\n=== 최근 오류 요약 ===\n").append(errorSummary)
+                    sb.toString().takeLast(200_000)
                 }
+                text = loaded
+                if (!isFinishing && !isDestroyed) {
+                    tv.text = text
+                    scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        tv.text = "로그 불러오기 실패: ${t.message}"
-                    }
+                if (!isFinishing && !isDestroyed) {
+                    tv.text = "로그 불러오기 실패: ${t.message}"
                 }
             } finally {
                 isLoading = false
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     private fun copy() {

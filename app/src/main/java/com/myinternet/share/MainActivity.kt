@@ -17,8 +17,6 @@ import android.net.wifi.WifiManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -27,11 +25,22 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.widget.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import com.google.zxing.integration.android.IntentIntegrator
 import com.google.zxing.integration.android.IntentResult
-import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
-class MainActivity : Activity() {
+class MainActivity : LifecycleActivity() {
     private lateinit var hostEt: EditText
     // v1.34: 서버 IP 자동 찾기 버튼·중복 실행 방지
     private lateinit var btnFindHost: Button
@@ -67,13 +76,15 @@ class MainActivity : Activity() {
     @Volatile private var tempCheckBlocked: Boolean = false
     @Volatile private var tempLastCheckConnAt: Long = 0L
     private val openVpnListener: () -> Unit = {
-        runOnUiThread {
-            if (!isFinishing && !isDestroyed) {
+        lifecycleScope.launch(Dispatchers.Main.immediate) {
+            if (isFinishing || isDestroyed) return@launch
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 refresh()
                 syncTempOpenVpnCard()
                 syncOpenVpnHeroOnTransition()
-                onOpenVpnStateChanged()
             }
+            // VPN 상태 전이에 따른 페일오버·사이트 확인은 화면이 백그라운드여도 이어져야 한다.
+            onOpenVpnStateChanged()
         }
     }
     private lateinit var btnExitApp: Button
@@ -165,16 +176,26 @@ class MainActivity : Activity() {
     private var lastRx = 0L
     private var lastLatencyProbeAt = 0L
     private val latencyProbing = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val uiHandler = Handler(Looper.getMainLooper())
+    /** v1.41: 연결 시도 15초 타임아웃 (Handler Runnable 대신 lifecycleScope Job). */
+    private var connectTimeoutJob: Job? = null
     /** v1.32: [연결 끊기]→앱 종료 시퀀스가 이미 시작됐는가(중복 예약 방지). */
     @Volatile private var appExitStarted = false
 
-    private val timeoutRunnable = Runnable {
-        if (isConnecting) {
-            isConnecting = false
-            updateStatus("연결 시간 초과", "다시 시도해 주세요", Color.RED)
-            refresh()
+    private fun scheduleConnectTimeout() {
+        connectTimeoutJob?.cancel()
+        connectTimeoutJob = lifecycleScope.launch(Dispatchers.Main) {
+            delay(15_000L)
+            if (!isFinishing && !isDestroyed && isConnecting) {
+                isConnecting = false
+                updateStatus("연결 시간 초과", "다시 시도해 주세요", Color.RED)
+                refresh()
+            }
         }
+    }
+
+    private fun cancelConnectTimeout() {
+        connectTimeoutJob?.cancel()
+        connectTimeoutJob = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -193,7 +214,7 @@ class MainActivity : Activity() {
             savedInstanceState.getBoolean("is_connecting").let { if (it) isConnecting = true }
             if (isConnecting) {
                 // 회전 직후 결과가 안 돌아와도 '연결 중' 에 갇히지 않게 기존 타임아웃을 다시 건다.
-                uiHandler.postDelayed(timeoutRunnable, 15000)
+                scheduleConnectTimeout()
             }
         }
         startStatsUpdater()
@@ -250,7 +271,7 @@ class MainActivity : Activity() {
         refresh()
         if (resumeCheckPending) {
             resumeCheckPending = false
-            uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 300)
+            launchUiDelayed(300) { checkAndPromptSystemPermissions() }
         }
     }
 
@@ -276,7 +297,7 @@ class MainActivity : Activity() {
         if (missing.isNotEmpty()) {
             requestPermissions(missing.toTypedArray(), 1)
         } else {
-            uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 350)
+            launchUiDelayed(350) { checkAndPromptSystemPermissions() }
         }
     }
 
@@ -287,7 +308,7 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1) {
-            uiHandler.postDelayed({ checkAndPromptSystemPermissions() }, 350)
+            launchUiDelayed(350) { checkAndPromptSystemPermissions() }
         }
     }
 
@@ -739,9 +760,9 @@ class MainActivity : Activity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.40"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.41"
         } catch (_: Throwable) {
-            "1.40"
+            "1.41"
         }
     }
 
@@ -1324,50 +1345,50 @@ class MainActivity : Activity() {
                 ?.bindProcessToNetwork(null)
         } catch (_: Throwable) {}
         var tries = 0
-        fun checkAndKill() {
-            val busy = AppExitPolicy.isBusy(
-                braveVpn = BraveVPNService.running,
-                wireGuard = WireGuardService.running,
-                hotspotServer = ServerService.running,
-                embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || XrayService.isCoreAlive(),
-                tempOpenVpn = OpenVpnController.isActive()
-            )
-            if (AppExitPolicy.nextAction(busy, tries) == ExitAction.EXIT) {
-                try {
-                    (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
-                        ?.bindProcessToNetwork(null)
-                } catch (_: Throwable) {}
-                try {
-                    finishAndRemoveTask()
-                } catch (_: Throwable) {
-                    finish()
+        lifecycleScope.launch(Dispatchers.Main) {
+            delay(AppExitPolicy.FIRST_CHECK_DELAY_MS)
+            while (isActive) {
+                val busy = AppExitPolicy.isBusy(
+                    braveVpn = BraveVPNService.running,
+                    wireGuard = WireGuardService.running,
+                    hotspotServer = ServerService.running,
+                    embeddedXray = XrayService.running || XrayService.starting || XrayService.transitioning || XrayService.isCoreAlive(),
+                    tempOpenVpn = OpenVpnController.isActive()
+                )
+                if (AppExitPolicy.nextAction(busy, tries) == ExitAction.EXIT) {
+                    try {
+                        (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                            ?.bindProcessToNetwork(null)
+                    } catch (_: Throwable) {}
+                    try {
+                        finishAndRemoveTask()
+                    } catch (_: Throwable) {
+                        finish()
+                    }
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                    return@launch
                 }
-                android.os.Process.killProcess(android.os.Process.myPid())
-            } else {
                 tries++
-                uiHandler.postDelayed({ checkAndKill() }, AppExitPolicy.POLL_INTERVAL_MS)
+                delay(AppExitPolicy.POLL_INTERVAL_MS)
             }
         }
-        uiHandler.postDelayed({ checkAndKill() }, AppExitPolicy.FIRST_CHECK_DELAY_MS)
     }
 
+    /**
+     * v1.41: 1초 주기 실시간 HUD 갱신을 lifecycleScope + repeatOnLifecycle(STARTED) 로 돌린다.
+     * 화면이 STOPPED(백그라운드/꺼짐)가 되면 코루틴이 취소되어 폴링·지연 측정이 멈추고,
+     * 다시 STARTED 가 되면 자동으로 재개된다.
+     */
     private fun startStatsUpdater() {
-        uiHandler.postDelayed(object : Runnable {
-            override fun run() {
-                if (isFinishing || isDestroyed) return
-                try {
-                    refresh()
-                    updateLiveMetrics()
-                } catch (_: Throwable) {
-                }
-                uiHandler.postDelayed(this, 1000)
-            }
-        }, 800)
+        launchStartedPolling(intervalMs = 1000L, initialDelayMs = 800L) {
+            refresh()
+            updateLiveMetrics()
+        }
     }
 
     /**
      * 1초마다 도는 실시간 표시: 업/다운 속도, 세션 유지 시간, 지연 등급.
-     * 지연 측정 자체는 5초에 한 번, 별도 스레드에서(메인 스레드 블로킹 금지).
+     * 지연 측정 자체는 5초에 한 번, Dispatchers.IO 코루틴에서(메인 스레드 블로킹 금지).
      */
     /** 누적 바이트의 차이로 초당 속도를 칠한다. 첫 샘플은 기준값만 잡아 0 B/s 로 시작한다. */
     private fun applyRateSample(tx: Long, rx: Long) {
@@ -1473,29 +1494,31 @@ class MainActivity : Activity() {
         }
         if (!latencyProbing.compareAndSet(false, true)) return
         lastLatencyProbeAt = now
-        Thread {
+        lifecycleScope.launch {
             try {
-                // v1.32: 원격 핫스팟 클라이언트(host != 127.0.0.1)면 서버와 같은 Wi-Fi 로
-                //   묶인 소켓으로 프로브해 셀룰러 기본 망으로 새어 '접속 거부/시간 초과'가 나지 않게 한다.
-                val factory = if (ClientNetworkPolicy.shouldBindWifi(BraveVPNService.currentActiveMode, target.first)) {
-                    NetUtil.findWifiSocketFactory(this, target.first)
-                } else null
-                val sample = LatencyProbe.viaSocks(target.first, target.second, socketFactory = factory)
+                val sample = withContext(Dispatchers.IO) {
+                    // v1.32: 원격 핫스팟 클라이언트(host != 127.0.0.1)면 서버와 같은 Wi-Fi 로
+                    //   묶인 소켓으로 프로브해 셀룰러 기본 망으로 새어 '접속 거부/시간 초과'가 나지 않게 한다.
+                    val factory = if (ClientNetworkPolicy.shouldBindWifi(BraveVPNService.currentActiveMode, target.first)) {
+                        NetUtil.findWifiSocketFactory(this@MainActivity, target.first)
+                    } else null
+                    LatencyProbe.viaSocks(target.first, target.second, socketFactory = factory)
+                }
                 LatencyMonitor.report(sample)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        tvPing.text = SpeedFormat.latency(sample.ms)
-                    }
+                if (!isFinishing && !isDestroyed && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    tvPing.text = SpeedFormat.latency(sample.ms)
                 }
                 if (sample.ms <= 0) {
                     AppLog.i("ui", "지연 측정 실패(${target.first}:${target.second}) ${sample.detail}")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 AppLog.e("ui", "지연 측정 예외", t)
             } finally {
                 latencyProbing.set(false)
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /**
@@ -1505,12 +1528,13 @@ class MainActivity : Activity() {
     private fun scheduleVpnStart(delayMs: Long, action: () -> Unit) {
         val token = vpnStartGate.next()
         pendingVpnStart = true
-        uiHandler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            if (!vpnStartGate.isCurrent(token)) return@postDelayed
+        lifecycleScope.launch(Dispatchers.Main) {
+            delay(delayMs)
+            if (isFinishing || isDestroyed) return@launch
+            if (!vpnStartGate.isCurrent(token)) return@launch
             pendingVpnStart = false
             action()
-        }, delayMs)
+        }
     }
 
     private fun toggleLocalGuard() {
@@ -1664,11 +1688,11 @@ class MainActivity : Activity() {
             LocalHotspot.start(
                 this,
                 onStoppedUi = {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
+                    lifecycleScope.launch(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed) return@launch
                         qrView.visibility = View.GONE
                         if (ServerService.running) {
-                            stopService(Intent(this, ServerService::class.java))
+                            stopService(Intent(this@MainActivity, ServerService::class.java))
                         }
                         if (BraveVPNService.running) {
                             syncStatusSummary()
@@ -1727,7 +1751,7 @@ class MainActivity : Activity() {
             pendingNetwork = null
             vpnStartGate.cancel()
             pendingVpnStart = false
-            uiHandler.removeCallbacks(timeoutRunnable)
+            cancelConnectTimeout()
         }
         try {
             (getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager)
@@ -1802,7 +1826,7 @@ class MainActivity : Activity() {
             updateStatus("WireGuard 연결 중...", "핸드셰이크 대기", Color.parseColor("#F57C00"))
             refresh()
 
-            uiHandler.postDelayed({
+            launchUiDelayed(3000) {
                 if (WireGuardService.running) {
                     updateStatus("WireGuard 연결됨", "S24+ 외부 IP 변경 적용됨", Color.parseColor("#6A1B9A"))
                 } else {
@@ -1810,7 +1834,7 @@ class MainActivity : Activity() {
                     updateStatus("WireGuard 실패", err, Color.RED)
                 }
                 refresh()
-            }, 3000)
+            }
         } catch (t: Throwable) {
             AppLog.e("ui", "WireGuard 서비스 시작 실패", t)
             Toast.makeText(this, "서비스 시작 실패: ${t.message}", Toast.LENGTH_LONG).show()
@@ -1833,13 +1857,13 @@ class MainActivity : Activity() {
         if (!silent) {
             updateStatus("대기 중", "WireGuard 해제됨", Color.parseColor("#333333"))
         }
-        uiHandler.postDelayed({ refresh() }, 500)
+        launchUiDelayed(500) { refresh() }
     }
 
     private fun stopClientSafely(silent: Boolean = false) {
         try {
             isConnecting = false
-            uiHandler.removeCallbacks(timeoutRunnable)
+            cancelConnectTimeout()
             // 해제하는 순간 예약된 지연 시작(모드 전환 등)도 무효화한다.
             vpnStartGate.cancel()
             pendingVpnStart = false
@@ -1867,7 +1891,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "연결 해제 완료", Toast.LENGTH_SHORT).show()
             }
 
-            uiHandler.postDelayed({ refresh() }, 350)
+            launchUiDelayed(350) { refresh() }
         } catch (t: Throwable) {
             AppLog.e("ui", "종료 중 오류", t)
         }
@@ -1889,8 +1913,7 @@ class MainActivity : Activity() {
         )
         refresh()
 
-        uiHandler.removeCallbacks(timeoutRunnable)
-        uiHandler.postDelayed(timeoutRunnable, 15000)
+        scheduleConnectTimeout()
 
         val hadTempOpenVpn = OpenVpnController.state == OpenVpnController.State.CONNECTED ||
             OpenVpnController.state == OpenVpnController.State.CONNECTING
@@ -1917,12 +1940,12 @@ class MainActivity : Activity() {
         // v1.35: 서비스 시작 최종 관문 — 서버 실행 중이면 원격 클라이언트 VPN 서비스를 시작하지 않는다.
         if (blockRemoteClientIfServerActive(selectedMode)) {
             isConnecting = false
-            uiHandler.removeCallbacks(timeoutRunnable)
+            cancelConnectTimeout()
             return
         }
         try {
             isConnecting = false
-            uiHandler.removeCallbacks(timeoutRunnable)
+            cancelConnectTimeout()
 
             val intent = Intent(this, BraveVPNService::class.java)
                 .putExtra("host", host)
@@ -1952,14 +1975,14 @@ class MainActivity : Activity() {
             val descText = if (selectedMode == "local") modeText else "서버 $host | $modeText"
             updateStatus("VPN 연결 중...", descText, Color.parseColor("#F57C00"))
 
-            uiHandler.postDelayed({
+            launchUiDelayed(500) {
                 if (BraveVPNService.running) {
                     syncStatusSummary()
                 } else if (BraveVPNService.lastError.isNotEmpty()) {
                     updateStatus("VPN 연결 실패", BraveVPNService.lastError, Color.RED)
                 }
                 refresh()
-            }, 500)
+            }
         } catch (t: Throwable) {
             isConnecting = false
             AppLog.e("ui", "startVpn 실패", t)
@@ -2093,17 +2116,21 @@ class MainActivity : Activity() {
             setCancelable(false)
             show()
         }
-        Thread {
-            val checks = try {
-                SelfDiagnostics.run(this)
-            } catch (t: Throwable) {
-                listOf(DiagCheck("diag", "진단 실행", CheckState.FAIL, t.message ?: t.javaClass.simpleName))
-            }
-            runOnUiThread {
+        lifecycleScope.launch {
+            var checks: List<DiagCheck> = emptyList()
+            try {
+                checks = try {
+                    withContext(Dispatchers.IO) { SelfDiagnostics.run(this@MainActivity) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    listOf(DiagCheck("diag", "진단 실행", CheckState.FAIL, t.message ?: t.javaClass.simpleName))
+                }
+            } finally {
                 try { progress.dismiss() } catch (_: Throwable) {}
-                if (!isFinishing && !isDestroyed) showDiagnosticsResult(checks)
             }
-        }.apply { isDaemon = true }.start()
+            if (!isFinishing && !isDestroyed) showDiagnosticsResult(checks)
+        }
     }
 
     private fun showDiagnosticsResult(checks: List<DiagCheck>) {
@@ -2138,24 +2165,27 @@ class MainActivity : Activity() {
             setCancelable(false)
             show()
         }
-        Thread {
-            val notes = try {
-                SelfDiagnostics.autoFix(this, checks, this)
-            } catch (t: Throwable) {
-                listOf("복구 중 오류: ${t.message ?: t.javaClass.simpleName}")
-            }
-            val wait = SelfDiagnostics.settleMillis(checks)
-            if (wait > 0L) {
-                try { Thread.sleep(wait) } catch (_: InterruptedException) {}
-            }
-            val again = try {
-                SelfDiagnostics.run(this)
-            } catch (_: Throwable) {
-                emptyList<DiagCheck>()
-            }
-            runOnUiThread {
-                try { progress.dismiss() } catch (_: Throwable) {}
-                if (isFinishing || isDestroyed) return@runOnUiThread
+        lifecycleScope.launch {
+            try {
+                val notes = try {
+                    withContext(Dispatchers.IO) { SelfDiagnostics.autoFix(this@MainActivity, checks, this@MainActivity) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    listOf("복구 중 오류: ${t.message ?: t.javaClass.simpleName}")
+                }
+                val wait = SelfDiagnostics.settleMillis(checks)
+                if (wait > 0L) {
+                    delay(wait)
+                }
+                val again = try {
+                    withContext(Dispatchers.IO) { SelfDiagnostics.run(this@MainActivity) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    emptyList<DiagCheck>()
+                }
+                if (isFinishing || isDestroyed) return@launch
                 refresh()
                 val message = buildString {
                     if (notes.isEmpty()) {
@@ -2168,13 +2198,15 @@ class MainActivity : Activity() {
                         append(DiagVerdict.report(again))
                     }
                 }
-                AlertDialog.Builder(this)
+                AlertDialog.Builder(this@MainActivity)
                     .setTitle("자동 복구 결과")
                     .setMessage(message)
                     .setPositiveButton("확인", null)
                     .show()
+            } finally {
+                try { progress.dismiss() } catch (_: Throwable) {}
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     private fun showQr() {
@@ -2262,7 +2294,7 @@ class MainActivity : Activity() {
             }
         } else if (requestCode == 100) {
             isConnecting = false
-            uiHandler.removeCallbacks(timeoutRunnable)
+            cancelConnectTimeout()
             val host = pendingHost
             pendingHost = ""
             if (resultCode == Activity.RESULT_OK && host.isNotBlank()) {
@@ -2322,40 +2354,41 @@ class MainActivity : Activity() {
         }
         val targetPort = if (useEmbedded) EmbeddedXrayManager.DEFAULT_SOCKS_PORT else ServerService.PORT
         Toast.makeText(this, "테스트 중...", Toast.LENGTH_SHORT).show()
-        Thread {
+        lifecycleScope.launch {
             try {
-                val tcpResult = Socks5Test.tcp(this, targetHost, targetPort, bindWifi = !useEmbedded)
-                val udpResult = Socks5Test.udp(this, targetHost, targetPort, bindWifi = !useEmbedded)
-                val msg = StringBuilder()
-                msg.append(if (useEmbedded) "대상: 내장 코어 127.0.0.1:$targetPort" else "대상: $targetHost:$targetPort")
-                msg.append("\nTCP: ").append(tcpResult)
-                msg.append("\nUDP: ").append(udpResult)
-                if (useEmbedded) {
-                    msg.append("\n\n활성 프로필: ").append(XrayService.activeProfileName.ifEmpty { "-" })
-                    msg.append("\n=== xray.log (끝 20줄) ===\n")
-                    msg.append(AppLog.readTail(this, EmbeddedXrayManager.XRAY_LOG, 20))
-                }
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        AlertDialog.Builder(this)
-                            .setTitle("결과")
-                            .setMessage(msg.toString())
-                            .setPositiveButton("확인", null)
-                            .show()
+                val msgText = withContext(Dispatchers.IO) {
+                    val tcpResult = Socks5Test.tcp(this@MainActivity, targetHost, targetPort, bindWifi = !useEmbedded)
+                    val udpResult = Socks5Test.udp(this@MainActivity, targetHost, targetPort, bindWifi = !useEmbedded)
+                    val msg = StringBuilder()
+                    msg.append(if (useEmbedded) "대상: 내장 코어 127.0.0.1:$targetPort" else "대상: $targetHost:$targetPort")
+                    msg.append("\nTCP: ").append(tcpResult)
+                    msg.append("\nUDP: ").append(udpResult)
+                    if (useEmbedded) {
+                        msg.append("\n\n활성 프로필: ").append(XrayService.activeProfileName.ifEmpty { "-" })
+                        msg.append("\n=== xray.log (끝 20줄) ===\n")
+                        msg.append(AppLog.readTail(this@MainActivity, EmbeddedXrayManager.XRAY_LOG, 20))
                     }
+                    msg.toString()
                 }
+                if (!isFinishing && !isDestroyed) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("결과")
+                        .setMessage(msgText)
+                        .setPositiveButton("확인", null)
+                        .show()
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        AlertDialog.Builder(this)
-                            .setTitle("테스트 실패")
-                            .setMessage("예외 발생: ${e.message}")
-                            .setPositiveButton("확인", null)
-                            .show()
-                    }
+                if (!isFinishing && !isDestroyed) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("테스트 실패")
+                        .setMessage("예외 발생: ${e.message}")
+                        .setPositiveButton("확인", null)
+                        .show()
                 }
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /**
@@ -2381,32 +2414,35 @@ class MainActivity : Activity() {
             btnFindHost.text = "찾는 중…"
         }
         Toast.makeText(this, "서버 IP를 찾는 중…", Toast.LENGTH_SHORT).show()
-        Thread {
-            var result: DiscoverResult? = null
+        lifecycleScope.launch {
             try {
-                result = NetUtil.discoverServerHostDetailed(this)
-            } catch (t: Throwable) {
-                AppLog.e("ui", "자동 찾기 예외", t)
-            }
-            val r = result ?: DiscoverResult(NetUtil.serverHost(this), false)
-            AppLog.i("ui", "자동 찾기: host=${r.host} open=${r.portOpen} probed=${r.probed.joinToString(",")}")
-            runOnUiThread {
-                findingHost.set(false)
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (this::btnFindHost.isInitialized) {
+                var result: DiscoverResult? = null
+                try {
+                    result = withContext(Dispatchers.IO) { NetUtil.discoverServerHostDetailed(this@MainActivity) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppLog.e("ui", "자동 찾기 예외", t)
+                }
+                val r = result ?: DiscoverResult(NetUtil.serverHost(this@MainActivity), false)
+                AppLog.i("ui", "자동 찾기: host=${r.host} open=${r.portOpen} probed=${r.probed.joinToString(",")}")
+                if (isFinishing || isDestroyed) return@launch
+                if (this@MainActivity::btnFindHost.isInitialized) {
                     btnFindHost.isEnabled = true
                     btnFindHost.text = "자동 찾기"
                 }
-                if (this::hostEt.isInitialized && r.host.isNotEmpty()) hostEt.setText(r.host)
+                if (this@MainActivity::hostEt.isInitialized && r.host.isNotEmpty()) hostEt.setText(r.host)
                 val msg = if (r.portOpen) {
                     "서버 발견: ${r.host}:${ServerService.PORT} (열림)"
                 } else {
                     "포트 ${ServerService.PORT} 응답 없음 — ${r.host} 로 채웠습니다"
                 }
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                 refresh()
+            } finally {
+                findingHost.set(false)
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /** v1.34: 서버 폰 자신의 핫스팟 IP 한 줄(잡힌 게 없으면 빈 문자열). */
@@ -2687,8 +2723,8 @@ class MainActivity : Activity() {
         OpenVpnController.removeStateListener(openVpnListener)
         try { statePulse?.cancel() } catch (_: Throwable) {}
         statePulse = null
+        // super.onDestroy() → LifecycleActivity 가 ON_DESTROY 를 전파해 lifecycleScope(모든 폴링·예약 작업)를 취소한다.
         super.onDestroy()
-        uiHandler.removeCallbacksAndMessages(null)
     }
 
     private fun fallbackToSystemVpnSettings() {
@@ -2727,7 +2763,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            uiHandler.postDelayed({ refresh() }, 500)
+            launchUiDelayed(500) { refresh() }
         } catch (t: Throwable) {
             Toast.makeText(this, "내장 우회 시작 오류: ${t.message}", Toast.LENGTH_LONG).show()
         }
@@ -2746,7 +2782,7 @@ class MainActivity : Activity() {
             }
         } catch (_: Throwable) {}
         if (!silent) syncXrayCard()
-        uiHandler.postDelayed({ refresh() }, 400)
+        launchUiDelayed(400) { refresh() }
     }
 
     private fun activateKoreaNormalMode() {
@@ -3049,7 +3085,7 @@ class MainActivity : Activity() {
         isConnecting = false
         pendingHost = ""
         pendingNetwork = null
-        uiHandler.removeCallbacks(timeoutRunnable)
+        cancelConnectTimeout()
 
         if (plan.cancelPendingConnect) {
             try { stopService(Intent(this, BraveVPNService::class.java)) } catch (_: Throwable) {}
@@ -3563,7 +3599,7 @@ class MainActivity : Activity() {
 
     private fun setTempProgress(text: String) {
         tempProgressText = text
-        runOnUiThread {
+        launchOnUiStarted {
             if (!isFinishing && !isDestroyed && tempAutoRunning.get()) {
                 tvTempVpnStatus?.text = text
                 tvTempVpnStatus?.setTextColor(UiKit.WARN)
@@ -3626,13 +3662,12 @@ class MainActivity : Activity() {
         val checkUrl = currentTempCheckUrl()
         val excludeKr = loadTempExcludeKr()
         val preferUs = loadTempPreferUs()
-        runOnUiThread {
-            if (!isFinishing && !isDestroyed) syncTempOpenVpnCard()
-        }
-        Thread {
+        launchOnUiStarted { syncTempOpenVpnCard() }
+        lifecycleScope.launch {
             var failure: String? = null
             var cancelled = false
             try {
+              withContext(Dispatchers.IO) {
                 val fetch = VpnGateClient.fetchServers(filesDir, onStage = { stage -> setTempProgress("◐ $stage") })
                 val all = fetch.result
                 AppLog.i("openvpn", "VPNGate 파싱: 서버 ${all.servers.size}개 (전체 ${all.totalRows}, 제외 ${all.skippedRows}) source=${fetch.sourceUrl}")
@@ -3736,7 +3771,7 @@ class MainActivity : Activity() {
                         }
                         setTempProgress("◐ 사이트 열림 확인 중… ${server.ip} → $checkUrl")
                         tempCheckBadge = "◐ 사이트 열림 확인 중…"
-                        runOnUiThread { if (!isFinishing && !isDestroyed) syncTempOpenVpnCard() }
+                        withContext(Dispatchers.Main) { if (!isFinishing && !isDestroyed) syncTempOpenVpnCard() }
                         val res = SiteAccessChecker.check(checkUrl, SiteAccessChecker.DEFAULT_TIMEOUT_MS)
                         if (tempAutoCancel.get()) { cancelled = true; break }
                         tempCheckBadge = res.badge
@@ -3746,7 +3781,7 @@ class MainActivity : Activity() {
                             "사이트 확인: ${server.country} ${server.ip} → ${res.verdict} HTTP ${res.httpCode} " +
                                 "(${res.elapsedMs}ms) ${res.detail}"
                         )
-                        runOnUiThread { if (!isFinishing && !isDestroyed) syncTempOpenVpnCard() }
+                        withContext(Dispatchers.Main) { if (!isFinishing && !isDestroyed) syncTempOpenVpnCard() }
                         if (res.isOpen) {
                             opened = server
                             openedResult = res
@@ -3769,10 +3804,10 @@ class MainActivity : Activity() {
                                 "${tempCountryLabel(okProbe)} · ${okProbe.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(okProbe).label} · $mbps · ${okServer.ip}"
                             } else "${okServer.country} ${okServer.ip}"
                             AppLog.i("openvpn", "✅ 사이트 열림 확인! ${okServer.country} ${okServer.ip} — $checkUrl HTTP ${okResult.httpCode}")
-                            runOnUiThread {
+                            withContext(Dispatchers.Main) {
                                 if (!isFinishing && !isDestroyed) {
                                     Toast.makeText(
-                                        this,
+                                        this@MainActivity,
                                         "✅ 사이트 열림 확인! $okSummary",
                                         Toast.LENGTH_LONG
                                     ).show()
@@ -3785,53 +3820,73 @@ class MainActivity : Activity() {
                             }
                         }
                     } else if (!cancelled && failure == null) {
-                        failure = "열리는 서버를 찾지 못했습니다 (${maxTry}개 시도" +
+                        val noneMsg = "열리는 서버를 찾지 못했습니다 (${maxTry}개 시도" +
                             (if (lastReason.isNotEmpty()) " · 마지막: $lastReason" else "") + ")"
-                        AppLog.e("openvpn", failure)
+                        failure = noneMsg
+                        AppLog.e("openvpn", noneMsg)
                         disconnectTempAndWait()
                     }
                 }
+              }
+            } catch (e: CancellationException) {
+                // Activity destroy 로 취소: 대기 중인 연결 요청을 무효화하고 취소를 그대로 전파한다.
+                cancelled = true
+                tempAutoCancel.set(true)
+                tempConnectSeq.cancel()
+                pendingTempSeq = 0
+                pendingTempServer = null
+                tempConnectPending = false
+                throw e
             } catch (t: Throwable) {
                 if (!cancelled) failure = t.message ?: t.javaClass.simpleName
                 AppLog.e("openvpn", "임시 OpenVPN 자동 추출 실패", t)
-                disconnectTempAndWait()
+                try {
+                    withContext(NonCancellable + Dispatchers.IO) { disconnectTempAndWait() }
+                } catch (_: Throwable) {
+                }
             } finally {
                 if (!cancelled) failure?.let { tempLastError = it }
                 tempProgressText = ""
                 tempAutoRunning.set(false)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        refresh()
-                        syncTempOpenVpnCard()
+                if (!isFinishing && !isDestroyed) {
+                    try {
+                        withContext(NonCancellable + Dispatchers.Main) {
+                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                refresh()
+                                syncTempOpenVpnCard()
+                            }
+                        }
+                    } catch (_: Throwable) {
                     }
                 }
             }
-        }.apply { isDaemon = true; name = "temp-openvpn-auto" }.start()
+        }
     }
 
     /**
      * UI 스레드로 연결을 요청하고 실제 CONNECTED 가 될 때까지 기다린다(최대 timeoutMs).
      * VPN 권한 대화상자를 기다리는 동안에는 타임아웃을 연장한다.
+     * v1.41: CountDownLatch·UI 스레드 대기 + 블로킹 sleep 대신 withContext(Main) + delay 를 쓰는 suspend 함수.
      */
-    private fun connectTempServerAndWait(server: VpnGateServer, timeoutMs: Long): TempConnectOutcome {
-        val latch = java.util.concurrent.CountDownLatch(1)
-        val posted = java.util.concurrent.atomic.AtomicBoolean(false)
-        runOnUiThread {
+    private suspend fun connectTempServerAndWait(server: VpnGateServer, timeoutMs: Long): TempConnectOutcome {
+        val posted = withContext(Dispatchers.Main) {
             try {
                 if (!isFinishing && !isDestroyed) {
-                    posted.set(true)
                     requestTempOpenVpnConnect(server)
-                }
-            } finally {
-                latch.countDown()
+                    true
+                } else false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
             }
         }
-        latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
         // 화면이 이미 닫혀 요청이 전달되지 않았으면 18초를 기다리지 말고 바로 취소한다.
-        if (!posted.get()) return TempConnectOutcome.CANCELLED
+        if (!posted) return TempConnectOutcome.CANCELLED
         val startedAt = System.currentTimeMillis()
         var deadline = startedAt + timeoutMs
         while (true) {
+            coroutineContext.ensureActive()
             if (tempAutoCancel.get()) return TempConnectOutcome.CANCELLED
             if (tempPermissionDenied) return TempConnectOutcome.PERMISSION_DENIED
             if (pendingTempServer != null) {
@@ -3847,30 +3902,24 @@ class MainActivity : Activity() {
                 else -> {}
             }
             if (System.currentTimeMillis() > deadline) return TempConnectOutcome.TIMEOUT
-            try {
-                Thread.sleep(120L)
-            } catch (_: InterruptedException) {
-                return TempConnectOutcome.CANCELLED
-            }
+            delay(120L)
         }
     }
 
     /** 현재 임시 OpenVPN 을 끄고 IDLE 이 될 때까지(최대 ~5초) 기다린다. */
-    private fun disconnectTempAndWait() {
-        runOnUiThread {
+    private suspend fun disconnectTempAndWait() {
+        withContext(Dispatchers.Main) {
             try {
-                if (!isFinishing && !isDestroyed) OpenVpnController.disconnect(this)
+                if (!isFinishing && !isDestroyed) OpenVpnController.disconnect(this@MainActivity)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
             }
         }
         val deadline = System.currentTimeMillis() + 5000L
         while (System.currentTimeMillis() < deadline) {
             if (OpenVpnController.state == OpenVpnController.State.IDLE) return
-            try {
-                Thread.sleep(120L)
-            } catch (_: InterruptedException) {
-                return
-            }
+            delay(120L)
         }
     }
 
@@ -3883,11 +3932,11 @@ class MainActivity : Activity() {
             tempSuppressFailover = false
             // 60초 이상 안정적으로 붙어 있으면 자동 페일오버 횟수를 초기화한다(반복 끊김 시 무한 루프 방지).
             val ipAtConnect = tempCurrentServerIp
-            uiHandler.postDelayed({
-                if (!isFinishing && !isDestroyed && OpenVpnController.isConnected() && tempCurrentServerIp == ipAtConnect) {
+            launchUiDelayed(60_000L) {
+                if (OpenVpnController.isConnected() && tempCurrentServerIp == ipAtConnect) {
                     tempFailoverAttempts = 0
                 }
-            }, 60_000L)
+            }
             val connAt = OpenVpnController.connectedAtMs
             if (connAt > 0L && connAt != tempLastCheckConnAt) {
                 tempLastCheckConnAt = connAt
@@ -3925,14 +3974,12 @@ class MainActivity : Activity() {
         if (!decision.shouldFailover) {
             AppLog.i("openvpn", "자동 페일오버 건너뜀: ${decision.reason}")
             if (!userInitiatedNow() && decision.reason.contains("최대")) {
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        Toast.makeText(
-                            this,
-                            "자동 전환 ${FailoverPolicy.DEFAULT_MAX_ATTEMPTS}회 끝 — [다시 열리는 서버 자동 찾기]를 눌러 주세요",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this,
+                        "자동 전환 ${FailoverPolicy.DEFAULT_MAX_ATTEMPTS}회 끝 — [다시 열리는 서버 자동 찾기]를 눌러 주세요",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
             return
@@ -3972,9 +4019,11 @@ class MainActivity : Activity() {
         tempCheckBadge = "◐ 사이트 열림 확인 중…"
         tempCheckBlocked = false
         syncTempOpenVpnCard()
-        Thread {
+        lifecycleScope.launch {
             try {
-                val res = SiteAccessChecker.check(url, SiteAccessChecker.DEFAULT_TIMEOUT_MS)
+                val res = withContext(Dispatchers.IO) {
+                    SiteAccessChecker.check(url, SiteAccessChecker.DEFAULT_TIMEOUT_MS)
+                }
                 AppLog.i(
                     "openvpn",
                     "수동 연결 사이트 확인: $labelAtStart → ${res.verdict} HTTP ${res.httpCode} (${res.elapsedMs}ms) ${res.detail}"
@@ -3983,33 +4032,33 @@ class MainActivity : Activity() {
                     tempCheckBadge = res.badge
                     tempCheckBlocked = res.isBlocked
                     if (res.isBlocked && ipAtStart.isNotEmpty()) tempBlockedIps.add(ipAtStart)
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (res.isOpen) {
-                            updateStatus(
-                                "임시 OpenVPN 연결됨",
-                                "✅ 사이트 열림 확인! · $labelAtStart",
-                                Color.parseColor("#2E7D32")
-                            )
-                        } else if (res.isBlocked) {
-                            updateStatus(
-                                "임시 OpenVPN 연결됨",
-                                "Cloudflare 차단됨 — [다음 서버 시도]로 다른 대역으로 넘어가세요",
-                                Color.parseColor("#C62828")
-                            )
-                        }
-                        syncTempOpenVpnCard()
+                    if (isFinishing || isDestroyed) return@launch
+                    if (res.isOpen) {
+                        updateStatus(
+                            "임시 OpenVPN 연결됨",
+                            "✅ 사이트 열림 확인! · $labelAtStart",
+                            Color.parseColor("#2E7D32")
+                        )
+                    } else if (res.isBlocked) {
+                        updateStatus(
+                            "임시 OpenVPN 연결됨",
+                            "Cloudflare 차단됨 — [다음 서버 시도]로 다른 대역으로 넘어가세요",
+                            Color.parseColor("#C62828")
+                        )
                     }
+                    syncTempOpenVpnCard()
                 } else {
-                    runOnUiThread { if (!isFinishing && !isDestroyed) syncTempOpenVpnCard() }
+                    if (!isFinishing && !isDestroyed) syncTempOpenVpnCard()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 AppLog.e("openvpn", "사이트 확인 중 오류", t)
-                runOnUiThread { if (!isFinishing && !isDestroyed) syncTempOpenVpnCard() }
+                if (!isFinishing && !isDestroyed) syncTempOpenVpnCard()
             } finally {
                 tempManualCheckRunning.set(false)
             }
-        }.apply { isDaemon = true; name = "temp-site-check" }.start()
+        }
     }
 
     private fun requestTempOpenVpnConnect(server: VpnGateServer, fromFailover: Boolean = false) {
@@ -4032,7 +4081,7 @@ class MainActivity : Activity() {
             // 이전 임시 OpenVPN(연결/연결 중/끊는 중/실패 정리)을 먼저 비운 뒤 새 서버로 연결한다.
             OpenVpnController.disconnect(this)
         }
-        uiHandler.removeCallbacks(timeoutRunnable)
+        cancelConnectTimeout()
         isConnecting = false
         // v1.30: 새 요청마다 토큰을 발급한다. 끊기 직후 예약된 지연 연결이 뒤늦게 실행되지 않게 한다.
         val seq = tempConnectSeq.next()
@@ -4069,21 +4118,21 @@ class MainActivity : Activity() {
             "${server.country} · ${server.ip} · ${probe.latencyMs}ms · ${OpenVpnProbe.speedGradeOf(probe).label}"
         } else "${server.country} · ${server.ip}"
         updateStatus("임시 OpenVPN 연결 중...", detail, Color.parseColor("#F57C00"))
-        uiHandler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            if (!tempConnectSeq.isCurrent(seq)) return@postDelayed
+        lifecycleScope.launch(Dispatchers.Main) {
+            delay(550L)
+            if (isFinishing || isDestroyed) return@launch
+            if (!tempConnectSeq.isCurrent(seq)) return@launch
             if (BraveVPNService.running || WireGuardService.running) {
                 stopClientSafely(silent = true)
                 stopWireGuardInternal(silent = true)
-                uiHandler.postDelayed({
-                    if (!isFinishing && !isDestroyed && tempConnectSeq.isCurrent(seq)) {
-                        reallyConnectTempOpenVpn(server, seq)
-                    }
-                }, 600)
+                delay(600L)
+                if (!isFinishing && !isDestroyed && tempConnectSeq.isCurrent(seq)) {
+                    reallyConnectTempOpenVpn(server, seq)
+                }
             } else {
                 reallyConnectTempOpenVpn(server, seq)
             }
-        }, 550)
+        }
     }
 
     private fun reallyConnectTempOpenVpn(server: VpnGateServer, seq: Int = tempConnectSeq.current()) {
@@ -4327,7 +4376,7 @@ class MainActivity : Activity() {
             if (wasAuto) "임시 OpenVPN 자동 찾기 중단 중…" else "임시 OpenVPN 해제 중…",
             UiKit.IDLE
         )
-        uiHandler.postDelayed({ refresh(); syncTempOpenVpnCard() }, 500)
+        launchUiDelayed(500) { refresh(); syncTempOpenVpnCard() }
     }
 
     private fun syncOpenVpnHeroOnTransition() {
@@ -4511,7 +4560,7 @@ class MainActivity : Activity() {
         when (key) {
             FeatureFlags.ADBLOCK_ENABLED -> {
                 if (enabled && AdBlockFilterManager.size() == 0) {
-                    thread(isDaemon = true) { AdBlockFilterManager.load(applicationContext) }
+                    lifecycleScope.launch(Dispatchers.IO) { AdBlockFilterManager.load(applicationContext) }
                 }
                 if (BraveVPNService.running) {
                     try {
