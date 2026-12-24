@@ -62,6 +62,12 @@ class BraveVPNService : VpnService() {
     private val healthWatchdog = ConnectionHealthWatchdog(failThreshold = 2, recoverCooldownMs = 60_000L)
     @Volatile private var healthProbeInFlight = false
     @Volatile private var statsTick = 0
+    /** v1.42: 자동 복구 백오프 — 연속 복구 실패 시 간격을 늘리고 정상 확인 시 초기화. */
+    private val recoveryBackoff = RecoveryBackoff()
+    /** v1.42: hev 통계 호출이 연속 실패한 횟수(stats 스레드 전용). */
+    private var statsNullCount = 0
+    /** v1.42: 절전 방지 잠금 재획득 로그 스로틀(60초). */
+    private var lastKeepAwakeRetryLogAt = 0L
     /** v1.31: 터널 세대 번호 — 지연된 복구 Runnable 이 새 터널/종료 후 뒤늦게 실행되지 않게 막는다. */
     @Volatile private var tunnelEpoch = 0
     /** 다시 붙일 때 쓰는 마지막 접속 호스트(로컬 모드는 항상 127.0.0.1). */
@@ -103,6 +109,7 @@ class BraveVPNService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
+            AppLog.i("vpn", DisconnectLog.cause(DisconnectLog.TUNNEL_ENDED, "사용자 요청으로 VPN 종료"))
             stopTunnel()
             if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
             else @Suppress("DEPRECATION") stopForeground(true)
@@ -355,6 +362,13 @@ class BraveVPNService : VpnService() {
                 .setSession(if (mode == "local") "MyInternet-Guard" else "MyInternet")
                 .setMtu(1420)
                 .addAddress("198.18.0.1", 32)
+            // v1.42: 원격 클라이언트는 로컬 기기 앱·앱의 명시적 네트워크 바인딩을 막지 않도록 allowBypass() 를 허용한다.
+            //   기반 핫스팟 Wi-Fi 에는 인터넷이 없어 우회해도 인터넷으로 새지 않고, local(이 폰 보호 VPN)은
+            //   광고차단·방화벽을 우회하지 못하도록 허용하지 않는다.
+            if (ClientNetworkPolicy.shouldAllowBypass(mode)) {
+                builder.allowBypass()
+                AppLog.i("vpn", "원격 클라이언트: allowBypass 허용(로컬 기기·앱이 지정한 소켓은 VPN 밖으로 나갈 수 있음)")
+            }
             // v1.38: 원격 클라이언트(mode != local)는 VPN DNS 로 공인 리졸버 1.1.1.1·8.8.8.8 을 쓴다.
             //   hev.yml 에서 mapdns 를 제거하면 hev 가 DNS UDP 53 패킷을 그대로 SOCKS5 UDP 로
             //   로컬 릴레이(127.0.0.1)에 넘기고, Socks5Server 가 TCP DNS-over-SOCKS5 로 포워딩한다.
@@ -632,7 +646,7 @@ class BraveVPNService : VpnService() {
             }
             if (!ok) {
                 lastError = "hev 터널 시작 실패"
-                AppLog.e("vpn", "TProxyStartService 실패")
+                AppLog.e("vpn", DisconnectLog.cause(DisconnectLog.START_FAIL, "TProxyStartService 실패"))
                 stopTunnel()
                 stopSelf()
                 return
@@ -677,7 +691,7 @@ class BraveVPNService : VpnService() {
             health(LinkHealth.UNKNOWN)
         } catch (t: Throwable) {
             lastError = t.message ?: t.javaClass.simpleName
-            AppLog.e("vpn", "터널 시작 실패", t)
+            AppLog.e("vpn", DisconnectLog.cause(DisconnectLog.START_FAIL, "터널 시작 실패"), t)
             stopTunnel()
             stopSelf()
         }
@@ -691,7 +705,7 @@ class BraveVPNService : VpnService() {
      * stopTunnel()/onDestroy() 에서 반드시 풀어준다.
      */
     @Suppress("DEPRECATION")
-    private fun acquireKeepAwake() {
+    private fun acquireKeepAwake(log: Boolean = true) {
         if (wakeLock == null) {
             try {
                 val pm = getSystemService(POWER_SERVICE) as? PowerManager
@@ -700,29 +714,68 @@ class BraveVPNService : VpnService() {
                     acquire()
                 }
             } catch (t: Throwable) {
-                AppLog.e("vpn", "CPU wake lock 획득 실패: ${t.javaClass.simpleName} ${t.message}")
+                if (log) AppLog.e("vpn", "CPU wake lock 획득 실패: ${t.javaClass.simpleName} ${t.message}")
+            }
+        } else if (wakeLock?.isHeld != true) {
+            try { wakeLock?.acquire() } catch (t: Throwable) {
+                if (log) AppLog.e("vpn", "CPU wake lock 재획득 실패: ${t.javaClass.simpleName} ${t.message}")
             }
         }
         if (wifiLock == null) {
-            try {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                val wifiMode = if (Build.VERSION.SDK_INT >= 29) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = wm?.createWifiLock(wifiMode, "MyInternet:vpn")?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            } catch (t: Throwable) {
-                AppLog.e("vpn", "Wi-Fi lock 획득 실패: ${t.javaClass.simpleName} ${t.message}")
+            wifiLock = createWifiLock(log)
+        } else if (wifiLock?.isHeld != true) {
+            try { wifiLock?.acquire() } catch (t: Throwable) {
+                if (log) AppLog.e("vpn", "Wi-Fi lock 재획득 실패: ${t.javaClass.simpleName} ${t.message}")
             }
         }
-        AppLog.i(
-            "vpn",
-            "절전 방지: CPU=${wakeLock?.isHeld == true} Wi-Fi=${wifiLock?.isHeld == true}"
-        )
+        if (log) {
+            AppLog.i(
+                "vpn",
+                "절전 방지: CPU=${wakeLock?.isHeld == true} Wi-Fi=${wifiLock?.isHeld == true}"
+            )
+        }
+    }
+
+    /**
+     * v1.42: Wi-Fi lock 생성. API 29+ 의 LOW_LATENCY 가 거부·무시되는 기기에서는 HIGH_PERF 로 폴백한다.
+     */
+    @Suppress("DEPRECATION")
+    private fun createWifiLock(log: Boolean = true): WifiManager.WifiLock? {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                val l = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "MyInternet:vpn")
+                l.setReferenceCounted(false)
+                l.acquire()
+                if (l.isHeld) return l
+                try { l.release() } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                if (log) AppLog.e("vpn", "Wi-Fi lock LOW_LATENCY 획득 실패 → HIGH_PERF 폴백: ${t.javaClass.simpleName}")
+            }
+        }
+        return try {
+            val l = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MyInternet:vpn")
+            l.setReferenceCounted(false)
+            l.acquire()
+            l
+        } catch (t: Throwable) {
+            if (log) AppLog.e("vpn", "Wi-Fi lock 획득 실패: ${t.javaClass.simpleName} ${t.message}")
+            null
+        }
+    }
+
+    /** v1.42: 3초 통계 루프에서 wake lock 이 풀렸는지 확인해 다시 잡는다(절전·OEM 정책으로 풀리는 경우 대비). */
+    private fun ensureKeepAwake() {
+        if (wakeLock?.isHeld == true && wifiLock?.isHeld == true) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastKeepAwakeRetryLogAt >= 60_000L) {
+            lastKeepAwakeRetryLogAt = now
+            AppLog.i(
+                "vpn",
+                "절전 방지 잠금이 풀려 다시 잡습니다 (CPU=${wakeLock?.isHeld == true} Wi-Fi=${wifiLock?.isHeld == true})"
+            )
+        }
+        acquireKeepAwake(log = false)
     }
 
     private fun releaseKeepAwake() {
@@ -757,22 +810,36 @@ class BraveVPNService : VpnService() {
             override fun onAvailable(network: Network) {
                 baseNets.add(network)
                 val remote = ClientNetworkPolicy.isRemoteClientMode(currentActiveMode)
-                if (!netBaselineSet) {
-                    // 등록 직후의 현재 망은 '기준'으로만 기록하고 복구를 트리거하지 않는다.
-                    netBaselineSet = true
-                    if (remote && boundWifiNetwork == null) {
-                        // v1.32: 원격 클라이언트가 Wi-Fi 없이 시작했다가 Wi-Fi 가 등장한 경우
-                        //   첫 콜백을 기준으로 삼아 삼키지 말고 그 Wi-Fi 로 다시 붙게 한다.
+                if (remote) {
+                    // v1.42: 원격 클라이언트는 '서버로 가는 핫스팟 Wi-Fi'가 실제로 바뀌었을 때만 다시 붙는다.
+                    //   다른 Wi-Fi(집 Wi-Fi 등)가 같이 보이거나 늦게 등장해도 불필요하게 터널을 재생성하지 않는다.
+                    //   또 시작 직후 3초 안에 Wi-Fi 가 등장한 경우도 놓치지 않는다(예전엔 3초 창에서 버려졌다).
+                    val desired = NetUtil.findWifiNetwork(this@BraveVPNService, activeHost)
+                    val changed = when {
+                        desired == null -> false
+                        boundWifiNetwork == null -> true
+                        desired != boundWifiNetwork -> true
+                        else -> false
+                    }
+                    if (!netBaselineSet) netBaselineSet = true
+                    if (changed) {
                         lastRecoveryAt = 0L
-                        scheduleNetworkRecovery("원격 클라이언트: Wi-Fi 등장(${describeNetwork(network)})")
+                        scheduleNetworkRecovery(
+                            if (boundWifiNetwork == null) {
+                                "원격 클라이언트: Wi-Fi 등장(${describeNetwork(desired!!)})"
+                            } else {
+                                "원격 클라이언트: 기반 Wi-Fi 변경(${describeNetwork(desired!!)})"
+                            }
+                        )
                     }
                     return
                 }
-                if (SystemClock.elapsedRealtime() - netWatchRegisteredAt < 3000) return
-                if (remote && boundWifiNetwork != network) {
-                    // v1.32: 다른/새 Wi-Fi 로 바뀌면 즉시 다시 붙어 새 Wi-Fi 에 고정한다.
-                    lastRecoveryAt = 0L
+                if (!netBaselineSet) {
+                    // 등록 직후의 현재 망은 '기준'으로만 기록하고 복구를 트리거하지 않는다.
+                    netBaselineSet = true
+                    return
                 }
+                if (SystemClock.elapsedRealtime() - netWatchRegisteredAt < 3000) return
                 scheduleNetworkRecovery("기반 네트워크 등장(${describeNetwork(network)})")
             }
 
@@ -780,8 +847,32 @@ class BraveVPNService : VpnService() {
                 val had = baseNets.remove(network)
                 if (SystemClock.elapsedRealtime() - netWatchRegisteredAt < 3000) return
                 if (!had) return
+                val remote = ClientNetworkPolicy.isRemoteClientMode(currentActiveMode)
+                if (remote) {
+                    // v1.42: 서버로 가는 Wi-Fi(기반 망)가 끊겼을 때만 복구한다.
+                    val bound = boundWifiNetwork
+                    if (bound != null && bound != network) return
+                    if (baseNets.isEmpty()) {
+                        AppLog.i(
+                            "vpn",
+                            DisconnectLog.cause(
+                                DisconnectLog.UNDERLYING_LOST,
+                                "원격 클라이언트: 기반 Wi-Fi 가 끊겼습니다(${describeNetwork(network)}) → 새 Wi-Fi 가 올라오면 다시 붙입니다"
+                            )
+                        )
+                        return
+                    }
+                    scheduleNetworkRecovery("원격 클라이언트: 기반 Wi-Fi 끊김(${describeNetwork(network)})")
+                    return
+                }
                 if (baseNets.isEmpty()) {
-                    AppLog.i("vpn", "기반 네트워크가 모두 끊겼습니다(${describeNetwork(network)}) → 새 망이 올라오면 다시 붙입니다")
+                    AppLog.i(
+                        "vpn",
+                        DisconnectLog.cause(
+                            DisconnectLog.UNDERLYING_LOST,
+                            "기반 네트워크가 모두 끊겼습니다(${describeNetwork(network)}) → 새 망이 올라오면 다시 붙입니다"
+                        )
+                    )
                     return
                 }
                 scheduleNetworkRecovery("기반 네트워크 끊김(${describeNetwork(network)})")
@@ -864,7 +955,7 @@ class BraveVPNService : VpnService() {
         lastRecoveryAt = now
         val mode = currentActiveMode.ifEmpty { "local" }
         val host = activeHost.ifEmpty { "127.0.0.1" }
-        AppLog.i("vpn", "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)")
+        AppLog.i("vpn", DisconnectLog.cause(DisconnectLog.NETWORK_CHANGE, "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)"))
         // 로컬 모드는 hev 가 127.0.0.1:10808(내장 코어)에 붙어 있어 망이 바뀌어도 지역 소켓은 건재하다.
         // 그래서 코어만 새로 띄우면 된다. 핫스팟 클라이언트 모드는 hev 가 데이터 폰 주소로 직접 붙으므로
         // 터널을 다시 만들어 새 주소·새 망으로 붙여야 한다.
@@ -890,15 +981,26 @@ class BraveVPNService : VpnService() {
                     statsTick++
                     // v1.40: Wi-Fi 기반 망 선언 후 VPN 이 INTERNET/VALIDATED 를 잃으면 빈 배열로 폴백한다.
                     try { checkUnderlyingCapabilityGuard() } catch (_: Throwable) {}
+                    // v1.42: 절전·OEM 정책으로 풀린 wake lock 을 3초마다 확인해 다시 잡는다.
+                    try { ensureKeepAwake() } catch (_: Throwable) {}
                     // 3초 주기인데 더 크게 벌어졌다면 프로세스가 절전으로 멈췄다가 깨어난 것이다.
                     // 그동안 서버 쪽 소켓이 죽었을 수 있으므로 새 소켓으로 다시 붙인다.
                     val frozenMs = SystemClock.elapsedRealtime() - sleptAt
                     if (frozenMs > 15_000) {
-                        AppLog.e("vpn", "절전으로 ${frozenMs / 1000}초 멈췄습니다(3초 주기) → 네트워크를 다시 붙입니다")
+                        AppLog.e(
+                            "vpn",
+                            DisconnectLog.cause(
+                                DisconnectLog.SLEEP_FREEZE,
+                                "절전으로 ${frozenMs / 1000}초 멈췄습니다(3초 주기) → 네트워크를 다시 붙입니다"
+                            )
+                        )
                         mainHandler.post {
                             if (running) scheduleNetworkRecovery("절전 정지 ${frozenMs / 1000}초")
                         }
                     }
+                    // v1.42: hev 네이티브 터널 스레드가 살아 있는지(TProxyIsRunning) 직접 확인한다.
+                    //   통계·헬스 프로브는 릴레이·코어 쪽만 보기 때문에 hev 가 죽어도 '정상'으로 보일 수 있었다.
+                    val nativeDead = started && !isNativeHevRunning()
                     val bridgeDead = tunBridge?.let { !it.isAlive() } ?: false
                     val socksDead = localSocks != null && (localSocks?.isHealthy() == false)
                     // 직결 모드는 내장 코어에 직접 붙기 때문에, 코어가 죽으면 새 연결이 모두 막힌다.
@@ -909,15 +1011,17 @@ class BraveVPNService : VpnService() {
                         !XrayService.transitioning
                     coreMissCount = if (coreDown) coreMissCount + 1 else 0
 
-                    if (bridgeDead || socksDead) {
+                    if (bridgeDead || socksDead || nativeDead) {
+                        val why = when {
+                            nativeDead -> "hev 네이티브 터널 종료(TProxyIsRunning=false)"
+                            bridgeDead -> "브리지 스레드 종료"
+                            else -> "릴레이 서버 종료"
+                        }
                         AppLog.e(
                             "vpn",
-                            "터널 이상 감지 (bridgeDead=$bridgeDead socksDead=$socksDead) → 자동 복구 시도"
+                            "터널 이상 감지 ($why, bridgeDead=$bridgeDead socksDead=$socksDead) → 자동 복구 예약"
                         )
-                        // 터널 재생성은 블로킹 작업(establish·JNI·파일) — 메인 스레드 대신 작업 스레드에서.
-                        thread(isDaemon = true, name = "vpn-rebuild") {
-                            if (running) startTunnel(host, mode)
-                        }
+                        scheduleTunnelRebuild(why)
                         break
                     }
 
@@ -928,7 +1032,18 @@ class BraveVPNService : VpnService() {
                         }
                     }
 
-                    val s = getStatsSafe() ?: continue
+                    val s = getStatsSafe()
+                    if (s == null) {
+                        // v1.42: hev 통계 호출이 연속으로 실패하면 네이티브 터널이 멈췄다고 보고 재생성한다.
+                        statsNullCount++
+                        if (statsNullCount >= 3) {
+                            AppLog.e("vpn", "hev 통계 응답 없음 ${statsNullCount}회 연속 → 자동 복구 예약")
+                            scheduleTunnelRebuild("hev 통계 응답 없음 ${statsNullCount}회 연속")
+                            break
+                        }
+                        continue
+                    }
+                    statsNullCount = 0
                     if (s.size >= 4) {
                         updateRates(s[1], s[3])
                         // 알림의 속도·지연시간을 함께 갱신한다(3초 주기).
@@ -960,6 +1075,8 @@ class BraveVPNService : VpnService() {
                                 health(decision.health)
                                 if (sample.ms > 0) {
                                     LatencyMonitor.report(sample)
+                                    // v1.42: 정상 확인 → 자동 복구 백오프를 처음으로 되돌린다.
+                                    recoveryBackoff.onHealthy()
                                 }
                                 if (decision.consecutiveFailures > 0) {
                                     AppLog.i(
@@ -970,7 +1087,7 @@ class BraveVPNService : VpnService() {
                                 }
                                 if (decision.shouldRecover) {
                                     if (ConnectionSettings.isAutoReconnect(this@BraveVPNService)) {
-                                        AppLog.e("vpn", decision.reason)
+                                        AppLog.e("vpn", DisconnectLog.cause(DisconnectLog.HEALTH_PROBE, decision.reason))
                                         mainHandler.post {
                                             if (running) scheduleHealthRecovery(decision.reason)
                                         }
@@ -1079,16 +1196,49 @@ class BraveVPNService : VpnService() {
         return host to ServerService.PORT
     }
 
+    /**
+     * v1.42: hev 네이티브 터널 스레드가 살아 있는지(JNI TProxyIsRunning).
+     *  예외가 나면 판단을 보류(true)해 잘못된 재생성 루프를 막는다.
+     */
+    private fun isNativeHevRunning(): Boolean = try {
+        TProxyService.TProxyIsRunning()
+    } catch (_: Throwable) {
+        true
+    }
+
+    /**
+     * v1.42: 터널 재생성을 백오프와 함께 예약한다.
+     *  연속 복구 실패 시 0 → 5 → 15 → 30 → 60초로 간격을 늘려 잦은 재생성(소켓 끊김·배터리 소모)을 막는다.
+     *  헬스 프로브가 정상이 되면 [recoveryBackoff] 가 초기화된다.
+     */
+    private fun scheduleTunnelRebuild(reason: String) {
+        if (!running) return
+        val epoch = tunnelEpoch
+        val delay = recoveryBackoff.nextDelayMs().coerceAtLeast(500L)
+        AppLog.e("vpn", DisconnectLog.cause(DisconnectLog.TUNNEL_STALL, "$reason → ${delay}ms 뒤 터널 재생성"))
+        mainHandler.postDelayed({
+            if (!running || epoch != tunnelEpoch) return@postDelayed
+            val host = activeHost.ifEmpty { "127.0.0.1" }
+            val mode = currentActiveMode.ifEmpty { "local" }
+            // 터널 재생성은 블로킹 작업(establish·JNI·파일) — 메인 스레드 대신 작업 스레드에서.
+            thread(isDaemon = true, name = "vpn-rebuild") {
+                if (running && epoch == tunnelEpoch) startTunnel(host, mode)
+            }
+        }, delay)
+    }
+
     /** 워치독이 끊김을 감지했을 때: 기반 망 집합과 무관하게 작업 스레드에서 복구한다. */
     private fun scheduleHealthRecovery(reason: String) {
         if (!running) return
         val epoch = tunnelEpoch
+        // v1.42: 연속 복구 실패 시 간격을 늘린다(첫 복구는 기존처럼 1.2초 뒤).
+        val delay = recoveryBackoff.nextDelayMs().coerceAtLeast(1200L)
         mainHandler.postDelayed({
             if (!running || epoch != tunnelEpoch) return@postDelayed
             thread(isDaemon = true, name = "vpn-health-recover") {
                 if (running && epoch == tunnelEpoch) recoverAfterNetworkChange(reason)
             }
-        }, 1200L)
+        }, delay)
     }
 
     /**
@@ -1098,6 +1248,8 @@ class BraveVPNService : VpnService() {
      */
     private fun stopTunnel() {
         synchronized(tunnelLock) { stopTunnelLocked() }
+        // v1.42: 진짜 종료일 때만 복구 백오프를 초기화한다(startTunnelLocked 안의 stopTunnelLocked 는 건드리지 않음).
+        recoveryBackoff.reset()
     }
 
     private fun stopTunnelLocked() {
@@ -1129,6 +1281,7 @@ class BraveVPNService : VpnService() {
         lastStatsRx = 0L
         healthProbeInFlight = false
         statsTick = 0
+        statsNullCount = 0
         healthWatchdog.reset()
         health(LinkHealth.UNKNOWN)
         LatencyMonitor.reset()
@@ -1151,11 +1304,25 @@ class BraveVPNService : VpnService() {
     }
 
     override fun onRevoke() {
+        AppLog.i("vpn", DisconnectLog.cause(DisconnectLog.REVOKED, "VpnService.onRevoke — 다른 VPN 앱·시스템이 터널을 회수"))
         stopTunnel()
         stopSelf()
     }
 
+    /**
+     * v1.42: 최근 목록에서 앱을 쓸어 닫아도 VPN 서비스는 살아 있어야 한다.
+     *  (START_STICKY + 포그라운드 알림 유지. 일부 제조사는 태스크 제거 시 FGS 를 건드리므로 알림을 한 번 다시 잡는다.)
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        AppLog.i("vpn", "onTaskRemoved — VPN 은 백그라운드에서 계속 유지합니다(mode=${currentActiveMode.ifEmpty { "-" }})")
+        if (running) {
+            try { promoteForeground(currentActiveMode.ifEmpty { "udp" }) } catch (_: Throwable) {}
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        AppLog.i("vpn", DisconnectLog.cause(DisconnectLog.TUNNEL_ENDED, "BraveVPNService.onDestroy — 서비스 종료"))
         stopTunnel()
         if (instance === this) instance = null
         super.onDestroy()

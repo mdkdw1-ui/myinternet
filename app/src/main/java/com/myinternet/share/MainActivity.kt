@@ -760,9 +760,9 @@ class MainActivity : LifecycleActivity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.41"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.42"
         } catch (_: Throwable) {
-            "1.41"
+            "1.42"
         }
     }
 
@@ -1026,7 +1026,7 @@ class MainActivity : LifecycleActivity() {
         splitHead.addView(tvSplitChip)
         tvSplitSummary = UiKit.text(this, SplitTunnelManager.summaryText(this), 11f, UiKit.INK_DIM).apply {
             setPadding(0, UiKit.dp(this@MainActivity, 5f), 0, UiKit.dp(this@MainActivity, 8f))
-            maxLines = 2
+            maxLines = 3
         }
         val splitBtn = UiKit.button(
             this, "분할 터널링 설정 (앱 고르기 · 금융 앱 자동 제외)",
@@ -1284,7 +1284,9 @@ class MainActivity : LifecycleActivity() {
             "권장 사용법\n" +
                 "· 한국 일반: [이 폰 보호 VPN] 끄고 그대로\n" +
                 "· 중국: 링크 한 번 붙여넣고 [중국 전체 켜기]\n" +
-                "· 한국 IP 변경: WireGuard 만 켜기 (고급)",
+                "· 한국 IP 변경: WireGuard 만 켜기 (고급)\n" +
+                "· VPN 을 거부하는 앱이 인터넷이 안 되면: [보호] 탭 → 분할 터널링에서 그 앱만 우회(제외)\n" +
+                "· VPN 없이 쓰기: Firefox 등 앱 자체 프록시 설정에 SOCKS5 127.0.0.1:10808(내장 우회) 또는 서버 IP:1080",
             10f, UiKit.INK_FAINT
         ).apply { setPadding(UiKit.dp(this@MainActivity, 6f), UiKit.dp(this@MainActivity, 22f), 0, 0) }
         root.addView(hint)
@@ -4480,7 +4482,17 @@ class MainActivity : LifecycleActivity() {
     private fun syncSplitCard() {
         val enabled = SplitTunnelManager.isEnabled(this)
         val only = SplitTunnelManager.isOnlyMode(this)
-        tvSplitSummary?.text = SplitTunnelManager.summaryText(this)
+        // v1.42: 핫스팟 클라이언트 모드에서 우회한 앱은 이 폰에 데이터가 없어 인터넷이 안 된다는 점을 요약에 표시한다.
+        val remote = BraveVPNService.running && ClientNetworkPolicy.isRemoteClientMode(BraveVPNService.currentActiveMode)
+        var summary = SplitTunnelManager.summaryText(this)
+        summary += when {
+            remote && enabled && !only ->
+                "\n⚠ 핫스팟 클라이언트 모드 — 우회한 앱은 이 폰에 데이터가 없어 인터넷이 안 될 수 있습니다"
+            !enabled ->
+                "\nVPN 을 거부하는 앱은 [분할 터널링 설정]에서 빼면 직통으로 동작합니다"
+            else -> ""
+        }
+        tvSplitSummary?.text = summary
         tvSplitChip?.let { chip ->
             UiKit.repaintChip(
                 chip,

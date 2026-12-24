@@ -136,3 +136,59 @@ object HealthText {
         LinkHealth.FAILING -> if (autoReconnect) "자동 복구 중" else "끊김 의심"
     }
 }
+
+/**
+ * v1.42: 자동 복구(터널 재생성·코어 재시작) 백오프 — 순수 Kotlin.
+ *
+ *  끊김이 계속되는데도 일정 간격으로 터널을 계속 부수고 다시 만들면 기존 소켓이 다 끊겨
+ *  "자주 끊긴다"는 체감을 키우고 배터리도 낭비된다.
+ *  복구 시도가 연속으로 실패하면(그 사이 헬스 프로브가 HEALTHY 가 되지 못하면) 대기 시간을
+ *  0 → 5 → 15 → 30 → 60초(상한)로 늘리고, 정상이 확인되면 곧바로 처음(0)으로 되돌린다.
+ */
+class RecoveryBackoff(
+    private val stepsMs: List<Long> = DEFAULT_STEPS_MS
+) {
+    @Volatile var attempts: Int = 0
+        private set
+
+    /** 복구를 예약할 때 호출. 이번 복구를 얼마나 늦출지(ms) 돌려주고 연속 시도 횟수를 올린다. */
+    @Synchronized
+    fun nextDelayMs(): Long {
+        val idx = attempts.coerceIn(0, stepsMs.lastIndex)
+        if (attempts < stepsMs.size) attempts++
+        return stepsMs[idx]
+    }
+
+    /** 헬스 프로브가 정상이면 호출 — 연속 실패 없음으로 되돌린다. */
+    @Synchronized
+    fun onHealthy() {
+        attempts = 0
+    }
+
+    @Synchronized
+    fun reset() {
+        attempts = 0
+    }
+
+    companion object {
+        val DEFAULT_STEPS_MS: List<Long> = listOf(0L, 5_000L, 15_000L, 30_000L, 60_000L)
+    }
+}
+
+/**
+ * v1.42: 끊김 원인을 구분해 로그에 남기는 문구(순수 Kotlin).
+ * AppLog 에서 "끊김 원인[" 로 찾으면 왜 끊겼는지 바로 가릴 수 있다.
+ */
+object DisconnectLog {
+    const val NETWORK_CHANGE = "네트워크 변경"
+    const val UNDERLYING_LOST = "기반 망 손실"
+    const val TUNNEL_ENDED = "터널 종료"
+    const val TUNNEL_STALL = "터널 멈춤"
+    const val DNS_FAIL = "DNS 실패"
+    const val SLEEP_FREEZE = "절전 정지"
+    const val HEALTH_PROBE = "헬스 프로브 무응답"
+    const val START_FAIL = "터널 시작 실패"
+    const val REVOKED = "시스템 회수"
+
+    fun cause(category: String, detail: String): String = "끊김 원인[$category] $detail"
+}

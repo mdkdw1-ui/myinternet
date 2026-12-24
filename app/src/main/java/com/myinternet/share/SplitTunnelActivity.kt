@@ -42,6 +42,7 @@ class SplitTunnelActivity : LifecycleActivity() {
     private lateinit var swAutoFinance: Switch
     private lateinit var tvSummary: TextView
     private lateinit var tvFinanceHint: TextView
+    private lateinit var tvNotice: TextView
     private lateinit var etSearch: EditText
     private lateinit var listView: ListView
     private lateinit var tvEmpty: TextView
@@ -134,6 +135,18 @@ class SplitTunnelActivity : LifecycleActivity() {
         }
         controls.addView(swEnable)
 
+        // v1.42: 모드별 안내 — 핫스팟 클라이언트 모드에서 우회하면 인터넷이 안 된다는 점을 분명히 알린다.
+        tvNotice = UiKit.text(
+            this,
+            SplitTunnelText.bypassNotice(
+                isRemoteClientMode(),
+                SplitTunnelManager.isEnabled(this),
+                SplitTunnelManager.isOnlyMode(this)
+            ),
+            11f, UiKit.ACCENT_DARK
+        ).apply { setPadding(0, dp(6), 0, 0) }
+        controls.addView(tvNotice)
+
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnModeBypass = UiKit.button(
             this, "앱별 우회(제외)", 0xFFE7EDF4.toInt(), UiKit.ACCENT_DARK,
@@ -177,6 +190,14 @@ class SplitTunnelActivity : LifecycleActivity() {
             isChecked = SplitTunnelManager.isAutoFinance(this@SplitTunnelActivity)
             setOnCheckedChangeListener { _, isChecked ->
                 SplitTunnelManager.setAutoFinance(this@SplitTunnelActivity, isChecked)
+                // v1.42: 핫스팟 클라이언트 모드에서는 우회된 앱이 인터넷에 못 나간다 — 전환 시 바로 알린다.
+                if (isChecked && isRemoteClientMode() && !SplitTunnelManager.isOnlyMode(this@SplitTunnelActivity)) {
+                    Toast.makeText(
+                        this@SplitTunnelActivity,
+                        "핫스팟 클라이언트 모드에서는 우회된 금융 앱이 인터넷에 나가지 못합니다",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
                 hasChanges = true
                 updateControls()
                 applyFilter()
@@ -327,6 +348,10 @@ class SplitTunnelActivity : LifecycleActivity() {
             isChecked = selected
             isEnabled = pkg != packageName
             setOnCheckedChangeListener { _, checked ->
+                // v1.42: 분할 터널링 스위치가 꺼져 있으면 앱을 골라도 아무 효과가 없었다 → 앱을 고르면 자동으로 켠다.
+                if (checked && !SplitTunnelManager.isEnabled(this@SplitTunnelActivity)) {
+                    SplitTunnelManager.setEnabled(this@SplitTunnelActivity, true)
+                }
                 SplitTunnelManager.setPackageSelected(this@SplitTunnelActivity, pkg, checked)
                 hasChanges = true
                 updateControls()
@@ -427,11 +452,20 @@ class SplitTunnelActivity : LifecycleActivity() {
         listView.visibility = if (filteredApps.isEmpty()) View.GONE else View.VISIBLE
     }
 
+    /** v1.42: 지금 핫스팟 클라이언트(원격) 모드로 연결돼 있는지 — 우회의 의미가 달라져 안내가 필요하다. */
+    private fun isRemoteClientMode(): Boolean =
+        BraveVPNService.running && ClientNetworkPolicy.isRemoteClientMode(BraveVPNService.currentActiveMode)
+
     private fun updateControls() {
         val enabled = SplitTunnelManager.isEnabled(this)
         val only = SplitTunnelManager.isOnlyMode(this)
         val auto = SplitTunnelManager.isAutoFinance(this)
+        val remoteClient = isRemoteClientMode()
         swEnable.isChecked = enabled
+        tvNotice.text = SplitTunnelText.bypassNotice(remoteClient, enabled, only)
+        tvNotice.setTextColor(
+            if (remoteClient && enabled && !only) 0xFFB3261E.toInt() else UiKit.ACCENT_DARK
+        )
         swAutoFinance.isChecked = auto
         swAutoFinance.isEnabled = enabled
         swAutoFinance.alpha = if (enabled) 1f else 0.55f

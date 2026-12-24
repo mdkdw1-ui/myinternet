@@ -15,7 +15,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * v1.41 단위 테스트: Coroutines + Lifecycle KTX 적용 (UI 생명주기 폴링·취소 안전성).
+ * v1.42 단위 테스트: Coroutines + Lifecycle KTX 적용 (UI 생명주기 폴링·취소 안전성).
  *
  *  - Activity 의 수동 Thread / Handler 폴링을 lifecycleScope + repeatOnLifecycle(STARTED) +
  *    Dispatchers.IO 로 정리했고, 화면이 STOPPED 면 폴링이 자동 취소·재개된다.
@@ -65,14 +65,14 @@ class V141LifecycleCoroutinesTest {
     }
 
     @Test
-    fun versionIs141AndCode24() {
+    fun versionIs142AndCode25() {
         val src = buildGradle()!!.readText()
-        assertTrue(src.contains("versionCode = 24"))
-        assertTrue(src.contains("versionName = \"1.41\""))
+        assertTrue(src.contains("versionCode = 25"))
+        assertTrue(src.contains("versionName = \"1.42\""))
         val main = text("MainActivity.kt")
         assertFalse("옛 1.40 fallback 이 남아 있으면 안 된다", main.contains("?: \"1.40\""))
-        assertTrue(main.contains("?: \"1.41\""))
-        assertTrue(main.contains("\"1.41\""))
+        assertTrue(main.contains("?: \"1.42\""))
+        assertTrue(main.contains("\"1.42\""))
     }
 
     // ── 2. LifecycleActivity 브리지 ───────────────────────────────────────

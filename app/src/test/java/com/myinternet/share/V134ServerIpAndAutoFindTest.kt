@@ -242,14 +242,14 @@ class V134ServerIpAndAutoFindTest {
         val g = buildGradle()
         assertNotNull("build.gradle.kts 를 찾을 수 없습니다", g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 24"))
-        assertTrue(src.contains("versionName = \"1.41\""))
+        assertTrue(src.contains("versionCode = 25"))
+        assertTrue(src.contains("versionName = \"1.42\""))
         val main = source("MainActivity.kt")!!.readText()
         assertFalse(main.contains("?: \"1.33\""))
         assertFalse(main.contains("?: \"1.34\""))
         assertFalse(main.contains("?: \"1.37\""))
-        assertTrue(main.contains("?: \"1.41\""))
-        assertTrue(main.contains("\"1.41\""))
+        assertTrue(main.contains("?: \"1.42\""))
+        assertTrue(main.contains("\"1.42\""))
     }
 
     @Test

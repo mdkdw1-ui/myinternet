@@ -103,6 +103,16 @@ object ClientNetworkPolicy {
     fun shouldSetUnmetered(mode: String?): Boolean = isRemoteClientMode(mode)
 
     /**
+     * v1.42: 원격 클라이언트 VPN 에 builder.allowBypass() 를 허용할지.
+     *
+     * 원격 클라이언트의 기반 망(핫스팟 Wi-Fi)에는 인터넷이 없어 앱이 우회해도 인터넷으로 새지 않는다.
+     * 대신 캐스트·프린터·스마트홈 같은 로컬 기기 앱이나 앱이 명시적으로 Wi-Fi 에 소켓을 묶을 때
+     * VPN 에 막히지 않는다(VpnService.Builder.allowBypass).
+     * local(이 폰 보호 VPN)은 광고차단·방화벽을 우회하지 못하도록 허용하지 않는다.
+     */
+    fun shouldAllowBypass(mode: String?): Boolean = isRemoteClientMode(mode)
+
+    /**
      * v1.40: 원격 클라이언트 VPN 의 기반 망(underlying networks) 선언 방식.
      *
      *  - WIFI: 서버로 나가는 핫스팟 Wi-Fi(wifiNet)를 기반 망으로 선언(builder.setUnderlyingNetworks(arrayOf(wifiNet))).

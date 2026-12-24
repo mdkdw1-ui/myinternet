@@ -44,6 +44,13 @@ class Socks5Server(
     /** v1.38: UDP 53 → TCP DNS-over-SOCKS5 포워딩 성공/실패 진단 스로틀. */
     private val dnsTcpOkThrottle = DiagLogThrottle()
     private val dnsTcpFailThrottle = DiagLogThrottle()
+    /** v1.42: AAAA 빈 응답 · 큰 응답 TC 변환 진단 스로틀. */
+    private val dnsAaaaThrottle = DiagLogThrottle()
+    private val dnsTcpTruncThrottle = DiagLogThrottle()
+    /** v1.42: 원격 클라이언트 DNS-over-TCP 응답 캐시(같은 질문은 TCP CONNECT 를 다시 열지 않는다). */
+    private val dnsResponseCache = DnsResponseCache()
+    /** v1.42: 1.1.1.1:53 실패가 이어지면 이 시각까지는 8.8.8.8:53 을 먼저 시도한다. */
+    @Volatile private var dnsTcpPreferBackupUntil = 0L
     @Volatile private var running = false
     @Volatile private var dohFailCount = 0
     @Volatile private var dohCooldownUntil = 0L
@@ -137,6 +144,10 @@ class Socks5Server(
         tcpOkThrottle.clear()
         dnsTcpOkThrottle.clear()
         dnsTcpFailThrottle.clear()
+        dnsAaaaThrottle.clear()
+        dnsTcpTruncThrottle.clear()
+        dnsResponseCache.clear()
+        dnsTcpPreferBackupUntil = 0L
         dohFailCount = 0
         dohCooldownUntil = 0L
     }
@@ -164,6 +175,8 @@ class Socks5Server(
         const val UDP_IDLE_TIMEOUT_MS = 330_000L
         /** v1.38: DNS-over-TCP 업스트림 질의 응답 대기 시간(ms). */
         const val DNS_TCP_TIMEOUT_MS = 5_000
+        /** v1.42: 뒤 DNS 서버로 성공했을 때 그 순서를 유지하는 시간(ms). */
+        const val DNS_TCP_BACKUP_PREFER_MS = 60_000L
     }
 
     fun start() {
@@ -481,7 +494,10 @@ class Socks5Server(
      */
     private fun dnsQueryViaTcp(upHost: String, upPort: Int, query: ByteArray): Pair<ByteArray, String> {
         var lastErr: Exception? = null
-        for ((server, port) in DnsTcpFraming.UPSTREAM_DNS_SERVERS) {
+        val preferBackup = System.currentTimeMillis() < dnsTcpPreferBackupUntil
+        val servers = DnsTcpFraming.orderedUpstreamServers(preferBackup)
+        val primary = DnsTcpFraming.UPSTREAM_DNS_SERVERS.firstOrNull()
+        for ((server, port) in servers) {
             var s: Socket? = null
             try {
                 val sock = connectViaUpstream(upHost, upPort, server, port)
@@ -492,6 +508,9 @@ class Socks5Server(
                 DnsTcpFraming.writeFramed(uo, query)
                 val resp = DnsTcpFraming.readFramed(ui)
                 if (resp == null || resp.isEmpty()) throw Exception("빈 DNS 응답")
+                // v1.42: 1.1.1.1 이 실패해 8.8.8.8 로 성공했으면 60초 동안은 그 순서를 유지한다(질의마다 5초 대기 방지).
+                dnsTcpPreferBackupUntil = if (primary != null && primary.first != server)
+                    System.currentTimeMillis() + DNS_TCP_BACKUP_PREFER_MS else 0L
                 return resp to "$server:$port"
             } catch (e: Exception) {
                 lastErr = e
@@ -500,6 +519,38 @@ class Socks5Server(
             }
         }
         throw lastErr ?: Exception("DNS-over-TCP 서버 없음")
+    }
+
+    /**
+     * v1.42: 원격 클라이언트 UDP DNS 질의 처리 — 캐시 확인 → (없으면) TCP DNS 질의 →
+     * UDP 한도(MAX_UDP_RESPONSE_BYTES)를 넘는 응답은 TC(Truncated)로 바꾸고, 성공 응답은 TTL 동안 캐시한다.
+     */
+    private fun dnsLookupViaTcp(upHost: String, upPort: Int, query: ByteArray): Pair<ByteArray, String> {
+        val key = DnsTcpFraming.queryCacheKey(query)
+        val now = System.currentTimeMillis()
+        if (key != null) {
+            val cached = dnsResponseCache.get(key, now)
+            if (cached != null) {
+                return DnsTcpFraming.rewriteId(cached, query) to "cache"
+            }
+        }
+        val (raw, via) = dnsQueryViaTcp(upHost, upPort, query)
+        if (raw.size > DnsTcpFraming.MAX_UDP_RESPONSE_BYTES) {
+            val tc = DnsTcpFraming.truncatedResponse(raw)
+            if (tc != null) {
+                if (dnsTcpTruncThrottle.shouldLog("dns-tcp-tc:$via")) {
+                    val msg = "DNS 응답 ${raw.size}B > UDP 한도(${DnsTcpFraming.MAX_UDP_RESPONSE_BYTES}B) → TC 응답(TCP 재질의 유도) $via"
+                    recordEvent(msg)
+                    AppLog.i("srv", msg)
+                }
+                return tc to via
+            }
+        }
+        if (key != null && DnsTcpFraming.responseRcode(raw) == 0) {
+            val ttl = DnsTcpFraming.minTtlSeconds(raw)
+            if (ttl != null) dnsResponseCache.put(key, raw, ttl, now)
+        }
+        return raw to via
     }
 
     private fun tcpConnect(c: Socket, i: InputStream, o: OutputStream, host: String, dport: Int) {
@@ -902,6 +953,31 @@ class Socks5Server(
             val clientPort = AtomicInteger(-1)
             val lastActive = AtomicLong(System.currentTimeMillis())
 
+            // v1.42: 업스트림(SOCKS5 서버) 제어 연결 감시 — 서버가 연결을 닫으면(서버 재시작·유휴 정리·망 끊김)
+            //   이 UDP 연관을 정리해 hev 가 다음 패킷에서 새 SOCKS5 UDP 연관을 맺게 한다.
+            //   예전에는 서버 쪽이 닫혀도 클라이언트가 보내는 동안 이 연관이 그대로 남아 UDP(QUIC·게임)가 먹통이었다.
+            thread(isDaemon = true, name = "socks-up-ctl") {
+                try {
+                    val ctlIn = sock.getInputStream()
+                    val b = ByteArray(1)
+                    while (running && !us.isClosed && !upUs.isClosed) {
+                        val r = try {
+                            ctlIn.read(b)
+                        } catch (_: java.net.SocketTimeoutException) {
+                            continue
+                        }
+                        if (r < 0) break
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { us.close() } catch (_: Exception) {}
+                    try { upUs.close() } catch (_: Exception) {}
+                    try { sock.close() } catch (_: Exception) {}
+                    try { c.close() } catch (_: Exception) {}
+                    AppLog.i("srv", "업스트림 제어 연결 종료 → UDP 연관 정리(다음 패킷에서 재연결)")
+                }
+            }
+
             // 클라이언트 -> 업스트림 SOCKS5 UDP 릴레이
             thread(isDaemon = true) {
                 val buf = ByteArray(65535 + 260)
@@ -1004,11 +1080,31 @@ class Socks5Server(
                             }
                             val replyAddrCopy = replyAddr.copyOf()
                             lastActive.set(System.currentTimeMillis())
+                            // v1.42: AAAA(IPv6) 질의는 이 VPN 이 IPv4 전용이라 빈 응답(NOERROR, 답 없음)으로 바로 답한다.
+                            //   local 모드의 hev mapdns 와 같은 결과 — 앱이 나갈 수 없는 IPv6 주소로 먼저 붙다 멈추지 않는다.
+                            if (DnsTcpFraming.isAaaaQuery(query)) {
+                                val empty = DnsTcpFraming.emptyNoDataResponse(query)
+                                if (empty != null) {
+                                    try {
+                                        val emptyPkt = DnsTcpFraming.buildUdpResponse(at, replyAddrCopy, dp, empty)
+                                        us.send(DatagramPacket(emptyPkt, emptyPkt.size, clientAddr, replyPort))
+                                        lastActive.set(System.currentTimeMillis())
+                                        if (dnsAaaaThrottle.shouldLog("dns-aaaa")) {
+                                            val msg = "DNS AAAA 빈 응답(IPv4 전용 터널) — IPv6 연결 시도 지연 방지"
+                                            recordEvent(msg)
+                                            AppLog.i("srv", msg)
+                                        }
+                                    } catch (e: Exception) {
+                                        logUdpSendFailure("클라이언트", "${clientAddr.hostAddress}:$replyPort", e)
+                                    }
+                                }
+                                continue
+                            }
                             try {
                                 pool.execute {
                                     if (!running) return@execute
                                     try {
-                                        val (dnsResp, via) = dnsQueryViaTcp(upHost, upPort, query)
+                                        val (dnsResp, via) = dnsLookupViaTcp(upHost, upPort, query)
                                         if (!running) return@execute
                                         val out = DnsTcpFraming.buildUdpResponse(at, replyAddrCopy, dp, dnsResp)
                                         val replyPkt = DatagramPacket(out, out.size, clientAddr, replyPort)
@@ -1021,7 +1117,10 @@ class Socks5Server(
                                         }
                                     } catch (e: Exception) {
                                         if (dnsTcpFailThrottle.shouldLog("dns-tcp-fail:${e.javaClass.simpleName}")) {
-                                            val msg = "DNS-over-TCP 실패 ${e.javaClass.simpleName}: ${e.message}"
+                                            val msg = DisconnectLog.cause(
+                                                DisconnectLog.DNS_FAIL,
+                                                "DNS-over-TCP 실패 ${e.javaClass.simpleName}: ${e.message}"
+                                            )
                                             recordEvent(msg)
                                             AppLog.e("srv", msg)
                                         }
