@@ -494,10 +494,13 @@ class Socks5Server(
      */
     private fun dnsQueryViaTcp(upHost: String, upPort: Int, query: ByteArray): Pair<ByteArray, String> {
         var lastErr: Exception? = null
+        // v1.43: 한 서버가 SERVFAIL/REFUSED 로 답했을 때, 다른 서버도 실패하면 그 응답이라도 돌려준다.
+        var failoverResp: Pair<ByteArray, String>? = null
         val preferBackup = System.currentTimeMillis() < dnsTcpPreferBackupUntil
         val servers = DnsTcpFraming.orderedUpstreamServers(preferBackup)
         val primary = DnsTcpFraming.UPSTREAM_DNS_SERVERS.firstOrNull()
-        for ((server, port) in servers) {
+        for ((idx, serverPort) in servers.withIndex()) {
+            val (server, port) = serverPort
             var s: Socket? = null
             try {
                 val sock = connectViaUpstream(upHost, upPort, server, port)
@@ -508,6 +511,13 @@ class Socks5Server(
                 DnsTcpFraming.writeFramed(uo, query)
                 val resp = DnsTcpFraming.readFramed(ui)
                 if (resp == null || resp.isEmpty()) throw Exception("빈 DNS 응답")
+                // v1.43: 앞 서버가 SERVFAIL/REFUSED 면 다음 서버에 다시 물어본다(1.1.1.1 ↔ 8.8.8.8).
+                val rcode = DnsTcpFraming.responseRcode(resp)
+                if (DnsTcpFraming.shouldFailoverRcode(rcode) && idx < servers.size - 1) {
+                    failoverResp = resp to "$server:$port"
+                    lastErr = Exception("DNS $server:$port rcode=$rcode → 다음 서버")
+                    continue
+                }
                 // v1.42: 1.1.1.1 이 실패해 8.8.8.8 로 성공했으면 60초 동안은 그 순서를 유지한다(질의마다 5초 대기 방지).
                 dnsTcpPreferBackupUntil = if (primary != null && primary.first != server)
                     System.currentTimeMillis() + DNS_TCP_BACKUP_PREFER_MS else 0L
@@ -518,6 +528,7 @@ class Socks5Server(
                 try { s?.close() } catch (_: Exception) {}
             }
         }
+        failoverResp?.let { return it }
         throw lastErr ?: Exception("DNS-over-TCP 서버 없음")
     }
 
@@ -1119,11 +1130,20 @@ class Socks5Server(
                                         if (dnsTcpFailThrottle.shouldLog("dns-tcp-fail:${e.javaClass.simpleName}")) {
                                             val msg = DisconnectLog.cause(
                                                 DisconnectLog.DNS_FAIL,
-                                                "DNS-over-TCP 실패 ${e.javaClass.simpleName}: ${e.message}"
+                                                "DNS-over-TCP 실패 ${e.javaClass.simpleName}: ${e.message} → SERVFAIL 즉시 응답"
                                             )
                                             recordEvent(msg)
                                             AppLog.e("srv", msg)
                                         }
+                                        // v1.43: 모든 업스트림 DNS 서버가 실패해도 클라이언트가 5초씩 기다리지 않도록
+                                        //   즉시 SERVFAIL 응답을 돌려준다(리졸버가 바로 다른 경로를 시도).
+                                        try {
+                                            val sf = DnsTcpFraming.servfailResponse(query)
+                                            if (sf != null && running) {
+                                                val out = DnsTcpFraming.buildUdpResponse(at, replyAddrCopy, dp, sf)
+                                                us.send(DatagramPacket(out, out.size, clientAddr, replyPort))
+                                            }
+                                        } catch (_: Exception) {}
                                     }
                                 }
                             } catch (e: Exception) {

@@ -760,9 +760,9 @@ class MainActivity : LifecycleActivity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.42"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.43"
         } catch (_: Throwable) {
-            "1.42"
+            "1.43"
         }
     }
 

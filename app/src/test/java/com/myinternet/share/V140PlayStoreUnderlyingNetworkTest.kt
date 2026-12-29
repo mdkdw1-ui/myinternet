@@ -307,11 +307,11 @@ class V140PlayStoreUnderlyingNetworkTest {
         val g = listOf(File("build.gradle.kts"), File("app/build.gradle.kts")).firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 25"))
-        assertTrue(src.contains("versionName = \"1.42\""))
+        assertTrue(src.contains("versionCode = 26"))
+        assertTrue(src.contains("versionName = \"1.43\""))
         val main = source("MainActivity.kt")!!.readText()
         assertFalse("옛 1.39 fallback 이 남아 있으면 안 된다", main.contains("?: \"1.39\""))
-        assertTrue(main.contains("?: \"1.42\""))
-        assertTrue(main.contains("\"1.42\""))
+        assertTrue(main.contains("?: \"1.43\""))
+        assertTrue(main.contains("\"1.43\""))
     }
 }

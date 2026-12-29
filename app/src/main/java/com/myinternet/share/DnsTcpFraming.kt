@@ -287,21 +287,42 @@ object DnsTcpFraming {
     }
 
     /**
-     * 질의와 같은 질문만 담고 답이 없는 응답(NOERROR, ANCOUNT=0)을 만든다.
-     * AAAA 질의를 빈 응답으로 돌려줄 때 쓴다(hev mapdns 가 local 모드에서 하는 것과 동일한 결과).
+     * 질의와 같은 질문만 담고 답이 없는 응답을 만든다.
+     * [rcode] 는 응답 코드(0=NOERROR, 2=SERVFAIL).
      */
-    fun emptyNoDataResponse(query: ByteArray): ByteArray? {
+    private fun questionOnlyResponse(query: ByteArray, rcode: Int): ByteArray? {
         if (query.size < DNS_HEADER_SIZE) return null
         val end = questionEndOffset(query)
         if (end < 0) return null
         val out = query.copyOfRange(0, end)
         out[2] = ((query[2].toInt() and 0x01) or 0x80).toByte() // QR=1, RD 유지
-        out[3] = 0x80.toByte()                                   // RA=1, RCODE=0
+        out[3] = (0x80 or (rcode and 0x0F)).toByte()             // RA=1, RCODE
         out[4] = 0
         out[5] = 1                                               // QDCOUNT=1
         for (i in 6..11) out[i] = 0                              // AN/NS/AR=0
         return out
     }
+
+    /**
+     * 질의와 같은 질문만 담고 답이 없는 응답(NOERROR, ANCOUNT=0)을 만든다.
+     * AAAA 질의를 빈 응답으로 돌려줄 때 쓴다(hev mapdns 가 local 모드에서 하는 것과 동일한 결과).
+     */
+    fun emptyNoDataResponse(query: ByteArray): ByteArray? = questionOnlyResponse(query, 0)
+
+    const val DNS_RCODE_SERVFAIL = 2
+    const val DNS_RCODE_REFUSED = 5
+
+    /**
+     * v1.43: 업스트림 DNS-over-TCP 가 모두 실패했을 때 클라이언트에 즉시 돌려줄 SERVFAIL 응답.
+     * 응답이 없으면 클라이언트 리졸버가 5초씩 재시도하며 체감 끊김이 길어진다.
+     */
+    fun servfailResponse(query: ByteArray): ByteArray? = questionOnlyResponse(query, DNS_RCODE_SERVFAIL)
+
+    /**
+     * v1.43: 한 DNS 서버가 SERVFAIL·REFUSED 로 답하면 다른 서버(8.8.8.8 ↔ 1.1.1.1)로 넘어갈 가치가 있다.
+     */
+    fun shouldFailoverRcode(rcode: Int): Boolean =
+        rcode == DNS_RCODE_SERVFAIL || rcode == DNS_RCODE_REFUSED
 
     /**
      * 응답을 TC(Truncated) 응답으로 바꾼다 — 헤더 + 첫 질문만 남기고 TC 비트를 세운다.
