@@ -111,10 +111,10 @@ class V143DnsServfailFailoverTest {
     @Test
     fun versionIs143AndCode26() {
         val src = buildGradle()!!.readText()
-        assertTrue(src.contains("versionCode = 26"))
-        assertTrue(src.contains("versionName = \"1.43\""))
+        assertTrue(src.contains("versionCode = 27"))
+        assertTrue(src.contains("versionName = \"1.44\""))
         val main = text("MainActivity.kt")
-        assertTrue(main.contains("?: \"1.43\""))
-        assertTrue(main.contains("\"1.43\""))
+        assertTrue(main.contains("?: \"1.44\""))
+        assertTrue(main.contains("\"1.44\""))
     }
 }

@@ -75,6 +75,22 @@ object DiagVerdict {
         }
     }
 
+    /**
+     * v1.44: 진단 결과 공유 문구 — 앱 버전·시각·기기 정보를 머리글에 붙여 누구에게나 보낼 수 있게 한다.
+     * 빈 시각·기기 정보는 줄을 넣지 않는다.
+     */
+    fun shareText(checks: List<DiagCheck>, appVersion: String, timestamp: String = "", deviceInfo: String = ""): String {
+        val head = mutableListOf<String>()
+        head.add("MyInternet v${appVersion.trim().removePrefix("v")} 자가 진단 결과")
+        if (timestamp.isNotBlank()) head.add("시각: ${timestamp.trim()}")
+        if (deviceInfo.isNotBlank()) head.add("기기: ${deviceInfo.trim()}")
+        return report(checks, head.joinToString("\n"))
+    }
+
+    /** v1.44: 진단 결과 공유 시트 제목. */
+    fun shareSubject(appVersion: String): String =
+        "MyInternet v${appVersion.trim().removePrefix("v")} 진단 결과"
+
     fun report(checks: List<DiagCheck>, header: String = ""): String {
         val sb = StringBuilder()
         if (header.isNotEmpty()) sb.append(header).append('\n')

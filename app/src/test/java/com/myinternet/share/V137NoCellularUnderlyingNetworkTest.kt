@@ -121,10 +121,10 @@ class V137NoCellularUnderlyingNetworkTest {
             .firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 26"))
-        assertTrue(src.contains("versionName = \"1.43\""))
+        assertTrue(src.contains("versionCode = 27"))
+        assertTrue(src.contains("versionName = \"1.44\""))
         val main = source("MainActivity.kt")!!.readText()
-        assertTrue(main.contains("?: \"1.43\""))
-        assertTrue(main.contains("\"1.43\""))
+        assertTrue(main.contains("?: \"1.44\""))
+        assertTrue(main.contains("\"1.44\""))
     }
 }

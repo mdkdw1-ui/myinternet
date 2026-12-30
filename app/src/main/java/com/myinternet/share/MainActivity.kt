@@ -760,9 +760,9 @@ class MainActivity : LifecycleActivity() {
 
     private fun appVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.43"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.44"
         } catch (_: Throwable) {
-            "1.43"
+            "1.44"
         }
     }
 
@@ -2143,7 +2143,7 @@ class MainActivity : LifecycleActivity() {
                 else "진단 결과"
             )
             .setMessage(DiagVerdict.report(checks, "MyInternet v${appVersionName()}"))
-            .setNeutralButton("로그", null)
+            .setNeutralButton("공유", null)
         if (fixes.isEmpty()) {
             builder.setPositiveButton("확인", null)
         } else {
@@ -2153,10 +2153,33 @@ class MainActivity : LifecycleActivity() {
         val dialog = builder.create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-                startActivity(Intent(this, LogActivity::class.java))
+                shareDiagnostics(checks)
             }
         }
         dialog.show()
+    }
+
+    /** v1.44: 진단 결과를 공유 시트로 보낸다. 공유 시트를 못 여는 기기에서는 클립보드에 복사한다. */
+    private fun shareDiagnostics(checks: List<DiagCheck>) {
+        val version = appVersionName()
+        val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.KOREA).format(java.util.Date())
+        val device = "${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+        val text = DiagVerdict.shareText(checks, version, stamp, device)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, DiagVerdict.shareSubject(version))
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        try {
+            startActivity(Intent.createChooser(send, "진단 결과 공유"))
+        } catch (t: Throwable) {
+            try {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("MyInternet 진단 결과", text))
+                Toast.makeText(this, "진단 결과를 클립보드에 복사했습니다", Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     /** 진단에서 찾은 문제를 실제로 고치고, 잠시 뒤 다시 진단해 결과를 보여준다. */
@@ -2203,6 +2226,7 @@ class MainActivity : LifecycleActivity() {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("자동 복구 결과")
                     .setMessage(message)
+                    .setNeutralButton("공유") { _, _ -> if (again.isNotEmpty()) shareDiagnostics(again) }
                     .setPositiveButton("확인", null)
                     .show()
             } finally {

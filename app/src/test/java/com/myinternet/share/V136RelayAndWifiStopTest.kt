@@ -54,7 +54,7 @@ class V136RelayAndWifiStopTest {
             .firstOrNull { it.isFile }
         assertNotNull(g)
         val src = g!!.readText()
-        assertTrue(src.contains("versionCode = 26"))
-        assertTrue(src.contains("versionName = \"1.43\""))
+        assertTrue(src.contains("versionCode = 27"))
+        assertTrue(src.contains("versionName = \"1.44\""))
     }
 }
