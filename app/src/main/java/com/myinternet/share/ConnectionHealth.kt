@@ -42,12 +42,20 @@ class ConnectionHealthWatchdog(
         private set
 
     @Synchronized
-    fun reset() {
+    fun reset(keepCooldown: Boolean = false) {
         health = LinkHealth.UNKNOWN
         consecutiveFailures = 0
         lastLatencyMs = 0
         lastSuccessAtMs = 0L
-        lastRecoverAtMs = 0L
+        if (!keepCooldown) lastRecoverAtMs = 0L
+    }
+
+    /** 프로브가 지연돼도 실제 수신(rx)이 흐르면 끊김이 아닌 회선 포화로 본다. */
+    @Synchronized
+    fun onTrafficAlive(nowMs: Long) {
+        consecutiveFailures = 0
+        health = LinkHealth.HEALTHY
+        lastSuccessAtMs = nowMs
     }
 
     /**
@@ -146,28 +154,35 @@ object HealthText {
  *  0 → 5 → 15 → 30 → 60초(상한)로 늘리고, 정상이 확인되면 곧바로 처음(0)으로 되돌린다.
  */
 class RecoveryBackoff(
-    private val stepsMs: List<Long> = DEFAULT_STEPS_MS
+    private val stepsMs: List<Long> = DEFAULT_STEPS_MS,
+    private val healthyThreshold: Int = 2
 ) {
     @Volatile var attempts: Int = 0
         private set
+    private var healthyStreak: Int = 0
 
     /** 복구를 예약할 때 호출. 이번 복구를 얼마나 늦출지(ms) 돌려주고 연속 시도 횟수를 올린다. */
     @Synchronized
     fun nextDelayMs(): Long {
+        healthyStreak = 0
         val idx = attempts.coerceIn(0, stepsMs.lastIndex)
         if (attempts < stepsMs.size) attempts++
         return stepsMs[idx]
     }
 
-    /** 헬스 프로브가 정상이면 호출 — 연속 실패 없음으로 되돌린다. */
+    /** 연속 healthyThreshold 회 정상 확인 시에만 백오프를 0 으로 되돌린다. */
     @Synchronized
     fun onHealthy() {
-        attempts = 0
+        healthyStreak++
+        if (healthyStreak >= healthyThreshold) {
+            attempts = 0
+        }
     }
 
     @Synchronized
     fun reset() {
         attempts = 0
+        healthyStreak = 0
     }
 
     companion object {

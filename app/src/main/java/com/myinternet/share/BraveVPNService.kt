@@ -20,6 +20,7 @@ import android.widget.Toast
 import hev.htproxy.TProxyService
 import java.io.File
 import java.net.Inet4Address
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class BraveVPNService : VpnService() {
@@ -59,8 +60,9 @@ class BraveVPNService : VpnService() {
     /** 연결된 지 시각(화면의 유지 시간 표시용). */
     @Volatile private var connectedAtElapsed = 0L
     /** v1.31: 연결 끊김 감지 워치독 (연속 무응답 시 자동 재연결). */
-    private val healthWatchdog = ConnectionHealthWatchdog(failThreshold = 2, recoverCooldownMs = 60_000L)
-    @Volatile private var healthProbeInFlight = false
+    private val healthWatchdog = ConnectionHealthWatchdog(failThreshold = 4, recoverCooldownMs = 60_000L)
+    private val healthProbeInFlightEpoch = AtomicInteger(-1)
+    @Volatile private var lastRxProgressAt = 0L
     @Volatile private var statsTick = 0
     /** v1.42: 자동 복구 백오프 — 연속 복구 실패 시 간격을 늘리고 정상 확인 시 초기화. */
     private val recoveryBackoff = RecoveryBackoff()
@@ -290,6 +292,7 @@ class BraveVPNService : VpnService() {
             val upDelta = (tx - lastStatsTx).coerceAtLeast(0L)
             lastDownRate = downDelta * 1000L / deltaMs
             lastUpRate = upDelta * 1000L / deltaMs
+            if (downDelta > 0L) lastRxProgressAt = now
         }
         lastStatsTx = tx
         lastStatsRx = rx
@@ -685,8 +688,9 @@ class BraveVPNService : VpnService() {
             // 이후 Wi-Fi 가 끊겼다 다시 붙거나 다른 망으로 바뀌면 자동으로 다시 붙인다.
             registerNetworkWatch()
             // v1.31: 연결 끊김 감지를 위한 워치독 상태 초기화(첫 15초 뒤 첫 헬스 프로브).
-            healthWatchdog.reset()
-            healthProbeInFlight = false
+            healthWatchdog.reset(keepCooldown = true)
+            healthProbeInFlightEpoch.set(-1)
+            lastRxProgressAt = 0L
             statsTick = 0
             health(LinkHealth.UNKNOWN)
         } catch (t: Throwable) {
@@ -946,7 +950,10 @@ class BraveVPNService : VpnService() {
      * 망이 바뀌면 서버로 나가던 TCP 소켓은 모두 죽은 상태다. 코어를 새로 띄워 새 소켓으로 다시 붙이고,
      * 코어를 쓸 수 없는 구성(프로필 없음)이면 터널을 다시 만든다. 30초 쿨다운으로 연쇄 재시작을 막는다.
      */
-    private fun recoverAfterNetworkChange(reason: String) {
+    private fun recoverAfterNetworkChange(
+        reason: String,
+        category: String = DisconnectLog.NETWORK_CHANGE
+    ) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastRecoveryAt < 30_000) {
             AppLog.i("vpn", "$reason → 최근 복구 직후라 건너뜁니다")
@@ -955,7 +962,7 @@ class BraveVPNService : VpnService() {
         lastRecoveryAt = now
         val mode = currentActiveMode.ifEmpty { "local" }
         val host = activeHost.ifEmpty { "127.0.0.1" }
-        AppLog.i("vpn", DisconnectLog.cause(DisconnectLog.NETWORK_CHANGE, "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)"))
+        AppLog.i("vpn", DisconnectLog.cause(category, "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)"))
         // 로컬 모드는 hev 가 127.0.0.1:10808(내장 코어)에 붙어 있어 망이 바뀌어도 지역 소켓은 건재하다.
         // 그래서 코어만 새로 띄우면 된다. 핫스팟 클라이언트 모드는 hev 가 데이터 폰 주소로 직접 붙으므로
         // 터널을 다시 만들어 새 주소·새 망으로 붙여야 한다.
@@ -1054,28 +1061,44 @@ class BraveVPNService : VpnService() {
                     // v1.31: 15초(3초×5틱)마다 실제 SOCKS 경로로 지연 헬스 프로브를 돌린다.
                     //   연속 2회 무응답이면 '끊김 의심' → 자동 재연결(코어 재시작 또는 터널 재생성).
                     //   프로브는 별도 스레드에서 돌려 통계·알림 갱신을 막지 않는다.
-                    if (statsTick % 5 == 0 && !healthProbeInFlight) {
-                        healthProbeInFlight = true
+                    val probeEpoch = tunnelEpoch
+                    if (statsTick % 5 == 0 && healthProbeInFlightEpoch.compareAndSet(-1, probeEpoch)) {
                         thread(isDaemon = true, name = "vpn-health") healthLoop@{
                             try {
-                                if (!running) return@healthLoop
+                                if (!running || probeEpoch != tunnelEpoch) return@healthLoop
                                 val target = healthProbeTarget(host, mode)
                                 // v1.32: 원격 클라이언트면 항상 서버와 같은 Wi-Fi 로 프로브한다.
                                 val probeFactory = if (ClientNetworkPolicy.shouldBindWifi(mode, target.first)) {
                                     NetUtil.findWifiSocketFactory(this@BraveVPNService, target.first)
                                 } else null
+                                val probeTimeout = if (mode == "local") {
+                                    HEALTH_PROBE_TIMEOUT_MS
+                                } else {
+                                    REMOTE_HEALTH_PROBE_TIMEOUT_MS
+                                }
                                 val sample = LatencyProbe.viaSocks(
                                     target.first, target.second,
-                                    timeoutMs = HEALTH_PROBE_TIMEOUT_MS,
+                                    timeoutMs = probeTimeout,
                                     socketFactory = probeFactory
                                 )
-                                if (!running) return@healthLoop
+                                if (!running || probeEpoch != tunnelEpoch) return@healthLoop
                                 val now = SystemClock.elapsedRealtime()
+                                val rxAlive = lastRxProgressAt > 0L && (now - lastRxProgressAt) <= RX_ACTIVE_GRACE_MS
+                                if (sample.ms <= 0 && rxAlive) {
+                                    healthWatchdog.onTrafficAlive(now)
+                                    health(LinkHealth.HEALTHY)
+                                    AppLog.i(
+                                        "vpn",
+                                        "헬스 프로브 지연(${target.first}:${target.second}) ${sample.detail} " +
+                                            "이나 수신(rx) 활성 중 → 재연결 보류"
+                                    )
+                                    return@healthLoop
+                                }
                                 val decision = healthWatchdog.onProbe(sample.ms > 0, sample.ms, now)
                                 health(decision.health)
                                 if (sample.ms > 0) {
                                     LatencyMonitor.report(sample)
-                                    // v1.42: 정상 확인 → 자동 복구 백오프를 처음으로 되돌린다.
+                                    // v1.42: 정상 확인(연속 기준 충족 시) → 자동 복구 백오프를 처음으로 되돌린다.
                                     recoveryBackoff.onHealthy()
                                 }
                                 if (decision.consecutiveFailures > 0) {
@@ -1089,7 +1112,9 @@ class BraveVPNService : VpnService() {
                                     if (ConnectionSettings.isAutoReconnect(this@BraveVPNService)) {
                                         AppLog.e("vpn", DisconnectLog.cause(DisconnectLog.HEALTH_PROBE, decision.reason))
                                         mainHandler.post {
-                                            if (running) scheduleHealthRecovery(decision.reason)
+                                            if (running && probeEpoch == tunnelEpoch) {
+                                                scheduleHealthRecovery(decision.reason)
+                                            }
                                         }
                                     } else {
                                         AppLog.i("vpn", "끊김 의심이지만 자동 재연결 설정이 꺼져 있어 기다립니다")
@@ -1098,7 +1123,7 @@ class BraveVPNService : VpnService() {
                             } catch (t: Throwable) {
                                 AppLog.e("vpn", "헬스 프로브 예외", t)
                             } finally {
-                                healthProbeInFlight = false
+                                healthProbeInFlightEpoch.compareAndSet(probeEpoch, -1)
                             }
                         }
                     }
@@ -1236,7 +1261,7 @@ class BraveVPNService : VpnService() {
         mainHandler.postDelayed({
             if (!running || epoch != tunnelEpoch) return@postDelayed
             thread(isDaemon = true, name = "vpn-health-recover") {
-                if (running && epoch == tunnelEpoch) recoverAfterNetworkChange(reason)
+                if (running && epoch == tunnelEpoch) recoverAfterNetworkChange(reason, DisconnectLog.HEALTH_PROBE)
             }
         }, delay)
     }
@@ -1250,6 +1275,7 @@ class BraveVPNService : VpnService() {
         synchronized(tunnelLock) { stopTunnelLocked() }
         // v1.42: 진짜 종료일 때만 복구 백오프를 초기화한다(startTunnelLocked 안의 stopTunnelLocked 는 건드리지 않음).
         recoveryBackoff.reset()
+        healthWatchdog.reset(keepCooldown = false)
     }
 
     private fun stopTunnelLocked() {
@@ -1279,10 +1305,11 @@ class BraveVPNService : VpnService() {
         lastStatsAt = 0L
         lastStatsTx = 0L
         lastStatsRx = 0L
-        healthProbeInFlight = false
+        healthProbeInFlightEpoch.set(-1)
+        lastRxProgressAt = 0L
         statsTick = 0
         statsNullCount = 0
-        healthWatchdog.reset()
+        healthWatchdog.reset(keepCooldown = true)
         health(LinkHealth.UNKNOWN)
         LatencyMonitor.reset()
         if (started) {
@@ -1368,6 +1395,8 @@ class BraveVPNService : VpnService() {
         }
 
         private const val HEALTH_PROBE_TIMEOUT_MS = 3500
+        private const val REMOTE_HEALTH_PROBE_TIMEOUT_MS = 8000
+        private const val RX_ACTIVE_GRACE_MS = 20_000L
 
         /** 화면표시용: 현재 연결 상대(로컬 모드는 127.0.0.1). */
         @Volatile var activeHostText: String = ""

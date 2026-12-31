@@ -174,7 +174,7 @@ class Socks5Server(
         const val TCP_IDLE_TIMEOUT_MS = 310_000
         const val UDP_IDLE_TIMEOUT_MS = 330_000L
         /** v1.38: DNS-over-TCP 업스트림 질의 응답 대기 시간(ms). */
-        const val DNS_TCP_TIMEOUT_MS = 5_000
+        const val DNS_TCP_TIMEOUT_MS = 8_000
         /** v1.42: 뒤 DNS 서버로 성공했을 때 그 순서를 유지하는 시간(ms). */
         const val DNS_TCP_BACKUP_PREFER_MS = 60_000L
     }
@@ -431,7 +431,7 @@ class Socks5Server(
         try {
             s.tcpNoDelay = true
             s.keepAlive = true
-            s.connect(InetSocketAddress(upHost, upPort), 5000)
+            s.connect(InetSocketAddress(upHost, upPort), 8000)
             s.soTimeout = 10_000
             val ui = DataInputStream(s.getInputStream())
             val uo = s.getOutputStream()
