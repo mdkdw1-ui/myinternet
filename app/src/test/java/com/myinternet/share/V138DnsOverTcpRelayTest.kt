@@ -460,7 +460,7 @@ class V138DnsOverTcpRelayTest {
         assertTrue(
             "DNS-over-TCP 응답 대기 시간은 짧게(DNS_TCP_TIMEOUT_MS) 제한한다",
             codeLines.any { it.contains("sock.soTimeout = DNS_TCP_TIMEOUT_MS") } &&
-                src.contains("DNS_TCP_TIMEOUT_MS = 5_000")
+                src.contains("DNS_TCP_TIMEOUT_MS = 8_000")
         )
         assertTrue(
             "성공/실패 진단은 DiagLogThrottle 로 남긴다",

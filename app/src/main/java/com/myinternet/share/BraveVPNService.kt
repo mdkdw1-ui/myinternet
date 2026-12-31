@@ -962,7 +962,12 @@ class BraveVPNService : VpnService() {
         lastRecoveryAt = now
         val mode = currentActiveMode.ifEmpty { "local" }
         val host = activeHost.ifEmpty { "127.0.0.1" }
-        AppLog.i("vpn", DisconnectLog.cause(category, "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)"))
+        val logLine = if (category == DisconnectLog.NETWORK_CHANGE) {
+            DisconnectLog.cause(DisconnectLog.NETWORK_CHANGE, "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)")
+        } else {
+            DisconnectLog.cause(category, "$reason → 자동 복구(mode=$mode 직결=$directLocalActive)")
+        }
+        AppLog.i("vpn", logLine)
         // 로컬 모드는 hev 가 127.0.0.1:10808(내장 코어)에 붙어 있어 망이 바뀌어도 지역 소켓은 건재하다.
         // 그래서 코어만 새로 띄우면 된다. 핫스팟 클라이언트 모드는 hev 가 데이터 폰 주소로 직접 붙으므로
         // 터널을 다시 만들어 새 주소·새 망으로 붙여야 한다.

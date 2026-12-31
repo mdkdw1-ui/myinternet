@@ -356,8 +356,10 @@ class V142AppConnectivityAndStabilityTest {
         assertEquals(5_000L, b.nextDelayMs())
         assertEquals(15_000L, b.nextDelayMs())
         b.onHealthy()
+        assertEquals("단일 정상 확인으로는 백오프를 유지", 3, b.attempts)
+        b.onHealthy()
         assertEquals(0, b.attempts)
-        assertEquals("정상 확인 뒤 다시 처음부터", 0L, b.nextDelayMs())
+        assertEquals("연속 정상 확인 뒤 다시 처음부터", 0L, b.nextDelayMs())
     }
 
     @Test
